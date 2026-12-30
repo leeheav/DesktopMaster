@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="DeskMasterUI.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- iOS Liquid Glass Palette & Refractive Brushes -->
+            <LinearGradientBrush x:Key="LiquidGlassSurfaceBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#30FFFFFF" Offset="0.0" />
+                <GradientStop Color="#16FFFFFF" Offset="0.38" />
+                <GradientStop Color="#1018263C" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="LiquidGlassElevatedBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#3CFFFFFF" Offset="0.0" />
+                <GradientStop Color="#1CFFFFFF" Offset="0.5" />
+                <GradientStop Color="#160F1D32" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="LiquidGlassRimBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#99FFFFFF" Offset="0.0" />
+                <GradientStop Color="#3DFFFFFF" Offset="0.48" />
+                <GradientStop Color="#2488C8FF" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="LiquidGlassHeroBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#4438A1FF" Offset="0.0" />
+                <GradientStop Color="#2880D4FF" Offset="0.45" />
+                <GradientStop Color="#24203050" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="LiquidGlassAccentPillBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#E8369EFF" Offset="0.0" />
+                <GradientStop Color="#E80A84FF" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <SolidColorBrush x:Key="LiquidGlassPillBgBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="LiquidGlassSubtleTextBrush" Color="#CCEDF4FF" />
+
+            <!-- Reusable iOS Liquid Glass Card Style -->
+            <Style x:Key="LiquidGlassCardStyle" TargetType="Border">
+                <Setter Property="CornerRadius" Value="22" />
+                <Setter Property="Padding" Value="18" />
+                <Setter Property="Background" Value="{StaticResource LiquidGlassSurfaceBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource LiquidGlassRimBrush}" />
+                <Setter Property="BorderThickness" Value="1.2" />
+            </Style>
+
+            <!-- Reusable iOS Liquid Glass Pill Button -->
+            <Style x:Key="GlassPillButtonStyle" TargetType="Button">
+                <Setter Property="CornerRadius" Value="18" />
+                <Setter Property="Padding" Value="16,9" />
+                <Setter Property="Background" Value="{StaticResource LiquidGlassPillBgBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource LiquidGlassRimBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Foreground" Value="#FFF8FBFF" />
+            </Style>
+
+            <!-- Reusable iOS Liquid Glass Primary Blue Pill Button -->
+            <Style x:Key="GlassPrimaryButtonStyle" TargetType="Button">
+                <Setter Property="CornerRadius" Value="18" />
+                <Setter Property="Padding" Value="18,9" />
+                <Setter Property="Background" Value="{StaticResource LiquidGlassAccentPillBrush}" />
+                <Setter Property="BorderBrush" Value="#99BFE3FF" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Foreground" Value="#FFFFFFFF" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+            </Style>
+
+            <!-- Quick Action Tile Button -->
+            <Style x:Key="GlassActionTileStyle" TargetType="Button">
+                <Setter Property="CornerRadius" Value="20" />
+                <Setter Property="Padding" Value="16,14" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Left" />
+                <Setter Property="VerticalContentAlignment" Value="Top" />
+                <Setter Property="Background" Value="{StaticResource LiquidGlassElevatedBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource LiquidGlassRimBrush}" />
+                <Setter Property="BorderThickness" Value="1.2" />
+                <Setter Property="Foreground" Value="#FFF8FBFF" />
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

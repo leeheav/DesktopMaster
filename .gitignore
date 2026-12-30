@@ -1,0 +1,26 @@
+# Build & Release artifacts
+build/
+dist/
+out/
+bin/
+obj/
+x64/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.exp
+*.log
+
+# CMake / vcpkg local state
+CMakeUserPresets.json
+vcpkg_installed/
+
+# Local runtime data & caches
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+portable.flag
