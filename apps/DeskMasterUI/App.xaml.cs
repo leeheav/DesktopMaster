@@ -41,6 +41,8 @@ public partial class App : Application
             Environment.Exit(0);
         };
         _mainWindow.Activate();
+        if (nint.TryParse(ParseStringArg(cliArgs, "--notify-hwnd="), out var owner) && owner > 0)
+            mainWindow.EnableTrayActivation(owner);
 
         if (autoCloseMs > 0)
         {

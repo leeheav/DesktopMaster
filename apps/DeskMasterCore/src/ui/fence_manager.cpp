@@ -35,6 +35,13 @@ constexpr UINT kCmdItemTogglePin = 50006;
 constexpr UINT kCmdItemRecycle = 50007;
 constexpr UINT kCmdItemProperties = 50008;
 constexpr UINT kCmdItemSystemMenu = 50009;
+constexpr UINT kCmdItemNewCard = 50010;
+constexpr UINT kCmdItemAuto = 50011;
+constexpr UINT kCmdNewCard = 51100;
+constexpr UINT kCmdEditNote = 51101;
+constexpr UINT kCmdSizeBase = 51110;
+constexpr UINT kCmdToolBase = 51200;
+constexpr UINT_PTR kToolTimer = 801;
 constexpr UINT kCmdItemMoveGroupBase = 50100;  // up to +99
 
 constexpr UINT kCmdFenceToggleView = 51001;
@@ -68,8 +75,10 @@ LRESULT CALLBACK InlineRenameEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     auto origProc = reinterpret_cast<WNDPROC>(GetPropW(hwnd, kPropOrigEditProc));
     auto targetFence = reinterpret_cast<HWND>(GetPropW(hwnd, kPropTargetFenceHwnd));
 
+    const bool multiline = (GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_MULTILINE) != 0;
+    const bool insertLine = multiline && !(GetKeyState(VK_CONTROL) & 0x8000);
     if (msg == WM_KEYDOWN) {
-        if (wParam == VK_RETURN) {
+        if (wParam == VK_RETURN && !insertLine) {
             if (GetPropW(hwnd, kPropRenameHandled) == nullptr) {
                 SetPropW(hwnd, kPropRenameHandled, reinterpret_cast<HANDLE>(1));
                 if (targetFence != nullptr) {
@@ -88,7 +97,7 @@ LRESULT CALLBACK InlineRenameEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
     } else if (msg == WM_CHAR) {
-        if (wParam == L'\r' || wParam == L'\n' || wParam == 27) {
+        if ((!insertLine && (wParam == L'\r' || wParam == L'\n')) || wParam == 27) {
             return 0;
         }
     } else if (msg == WM_KILLFOCUS) {
@@ -242,6 +251,11 @@ struct FenceManager::FenceWindowEntry {
     HWND renameEditHwnd = nullptr;
     HFONT renameFont = nullptr;
     bool renamingGroupTitle = false;
+    bool editingNote = false;
+    tools::State toolState;
+    tools::View toolView;
+    bool toolDirty = true;
+    UINT refreshMs = 0;
     std::string renamingItemId;
 
     // FR-094 precomputed static frosted-glass backdrop tile (recomputed only on wallpaper/theme/drop change)
@@ -329,7 +343,38 @@ RECT FenceManager::ComputePixelRectForGroup(const model::DesktopGroup& group) co
     const int y = work.top + static_cast<int>(std::round(group.rect.y * static_cast<float>(workH)));
     const int w = std::max(kMinFenceW, static_cast<int>(std::round(group.rect.w * static_cast<float>(workW))));
     const int h = std::max(kMinFenceH, static_cast<int>(std::round(group.rect.h * static_cast<float>(workH))));
-    return RECT{x, y, x + w, y + h};
+    RECT result{x, y, x + w, y + h};
+    ConstrainRect(group, result, static_cast<float>(GetDpiForSystem()) / 96);
+    return result;
+}
+
+void FenceManager::ConstrainRect(const model::DesktopGroup& group, RECT& rect, float dpi) const {
+    const auto work = ComputeWorkAreaRect();
+    const LONG minW = std::max<LONG>(kMinFenceW, static_cast<LONG>(208 * dpi));
+    const LONG minH = std::max<LONG>(kMinFenceH, static_cast<LONG>(
+        (group.toolId == "calendar" ? 276 : group.toolId == "timer" ? 176 : 142) * dpi));
+    const LONG width = std::min(work.right - work.left, std::max(minW, rect.right - rect.left));
+    const LONG height = std::min(work.bottom - work.top, std::max(minH, rect.bottom - rect.top));
+    rect.left = std::clamp(rect.left, work.left, work.right - width);
+    rect.top = std::clamp(rect.top, work.top, work.bottom - height);
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
+}
+
+bool FenceManager::ResizeGroup(const std::string& id, float width, float height) {
+    auto* group = m_model.FindGroup(id);
+    const auto it = m_windows.find(id);
+    if (!group || group->locked || it == m_windows.end() ||
+        !(width >= 0.10f && width <= 1 && height >= 0.08f && height <= 1)) return false;
+    auto& entry = *it->second;
+    auto resized = *group;
+    resized.rect.w = width;
+    resized.rect.h = height;
+    entry.pixelRect = ComputePixelRectForGroup(resized);
+    entry.blurTileDirty = true;
+    CommitPixelRectToModel(id, entry.pixelRect);
+    RenderGroup(id);
+    return true;
 }
 
 void FenceManager::ApplyEdgeAndSiblingSnapping(const std::string& movingGroupId, RECT& rect) const {
@@ -450,7 +495,7 @@ void FenceManager::CreateWindowForGroup(const model::DesktopGroup& group) {
         .onDropped =
             [this, rawEntry](const shell::DropPayload& payload) {
                 const auto* targetGroup = m_model.FindGroup(rawEntry->groupId);
-                if (targetGroup == nullptr) {
+                if (!targetGroup || targetGroup->type == model::GroupType::Tool) {
                     return;
                 }
                 if (targetGroup->type == model::GroupType::FolderPortal) {
@@ -490,9 +535,11 @@ void FenceManager::CreateWindowForGroup(const model::DesktopGroup& group) {
                 }
             },
     }));
-    (void)RegisterDragDrop(hwnd, entry->dropTarget.get());
+    if (group.type != model::GroupType::Tool) {
+        (void)RegisterDragDrop(hwnd, entry->dropTarget.get());
+    }
 
-    const bool shouldShow = m_allVisible && group.visible;
+    const bool shouldShow = m_allVisible && group.visible && !m_profileHiddenGroupIds.contains(group.id);
     ShowWindow(hwnd, shouldShow ? SW_SHOWNOACTIVATE : SW_HIDE);
 
     const std::string id = group.id;
@@ -530,6 +577,7 @@ void FenceManager::SyncAndRenderAll() {
         if (it == m_windows.end()) {
             CreateWindowForGroup(group);
         } else {
+            SetWindowTextW(it->second->hwnd, group.title.c_str());
             const bool hiddenByProfile = m_profileHiddenGroupIds.count(group.id) > 0;
             const bool shouldShow = m_allVisible && group.visible && !hiddenByProfile;
             ShowWindow(it->second->hwnd, shouldShow ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -584,10 +632,16 @@ void FenceManager::SetCurrentWallpaperPath(const std::filesystem::path& wallpape
     SyncAndRenderAll();
 }
 
-void FenceManager::ApplyProfileVisibility(bool hideAll, const std::unordered_set<std::string>& hiddenGroupIds) {
-    m_allVisible = !hideAll;
-    m_profileHiddenGroupIds = hiddenGroupIds;
-    SyncAndRenderAll();
+void FenceManager::ApplyScene(const theme::SceneProfile& profile, const theme::ThemeConfig& theme,
+                              const std::filesystem::path& wallpaperPath) {
+    m_allVisible = !profile.hideAllFences;
+    m_profileHiddenGroupIds = profile.hiddenGroupIds;
+    m_activeTheme = theme;
+    m_currentWallpaperPath = wallpaperPath;
+    InvalidateAllStaticBlurTiles();
+    if (!m_windows.empty()) {
+        SyncAndRenderAll();
+    }
 }
 
 void FenceManager::AlignGroupsToWallpaperAreas(const std::vector<wallpaper::WallpaperAreaSpec>& areas) {
@@ -618,8 +672,8 @@ void FenceManager::AlignGroupsToWallpaperAreas(const std::vector<wallpaper::Wall
         }
         const auto& a = areas[areaIdx++];
         model::RelativeRect aligned{};
-        aligned.x = std::clamp(a.x + 0.01f, 0.0f, 0.90f);
-        aligned.y = std::clamp(a.y + 0.015f, 0.0f, 0.90f);
+        aligned.x = std::clamp(a.x + 0.01f, 0.0f, 0.86f);
+        aligned.y = std::clamp(a.y + 0.015f, 0.0f, 0.86f);
         aligned.w = std::clamp(a.w - 0.02f, 0.14f, 1.0f - aligned.x);
         aligned.h = std::clamp(a.h - 0.03f, 0.14f, 1.0f - aligned.y);
         (void)m_model.SetGroupRect(g.id, aligned);
@@ -692,6 +746,19 @@ void FenceManager::FocusNextVisibleFence(const std::string& currentGroupId, bool
     SetFocus(visibleEntries[nextIdx]->hwnd);
 }
 
+void FenceManager::SetToolsPaused(bool paused) {
+    if (paused == m_toolsPaused) return;
+    m_toolsPaused = paused;
+    for (auto& [id, window] : m_windows) {
+        const auto* group = m_model.FindGroup(id);
+        if (!group || group->type != model::GroupType::Tool) continue;
+        KillTimer(window->hwnd, kToolTimer);
+        window->refreshMs = 0;
+        window->toolDirty = true;
+        if (!paused && IsWindowVisible(window->hwnd)) RenderGroup(id);
+    }
+}
+
 void FenceManager::RenderGroup(const std::string& groupId) {
     auto it = m_windows.find(groupId);
     const auto* group = m_model.FindGroup(groupId);
@@ -718,6 +785,22 @@ void FenceManager::RenderGroup(const std::string& groupId) {
 
     render::FenceRenderInput input{};
     input.group = &effectiveGroup;
+    if (group->type == model::GroupType::Tool) {
+        const bool active = !effectivelyRolledUp && !m_toolsPaused && IsWindowVisible(entry.hwnd);
+        if (active && entry.toolDirty) {
+            const auto* def = tools::Find(group->toolId);
+            entry.toolView = def ? def->read(entry.toolState, GetTickCount64()) : tools::View{.value = L"工具不可用"};
+            entry.toolDirty = false;
+        }
+        if (!active) entry.toolDirty = true;
+        const UINT interval = active ? entry.toolView.refreshMs : 0;
+        if (interval != entry.refreshMs) {
+            KillTimer(entry.hwnd, kToolTimer);
+            entry.refreshMs = interval;
+            if (interval) SetTimer(entry.hwnd, kToolTimer, interval, nullptr);
+        }
+        input.tool = &entry.toolView;
+    }
     input.theme = &m_activeTheme;
     input.staticBlurTile = entry.staticBlurTile.bgraPremultiplied.empty() ? nullptr : &entry.staticBlurTile;
     input.items = m_model.GetOrderedItemsForGroup(groupId);
@@ -750,15 +833,7 @@ void FenceManager::OnIconReady(const std::string& itemId) {
 
 void FenceManager::SetAllFencesVisible(bool visible) {
     m_allVisible = visible;
-    for (auto& [id, entry] : m_windows) {
-        const auto* group = m_model.FindGroup(id);
-        if (entry && entry->hwnd != nullptr && group != nullptr) {
-            ShowWindow(entry->hwnd, (m_allVisible && group->visible) ? SW_SHOWNOACTIVATE : SW_HIDE);
-            if (m_allVisible && group->visible) {
-                RenderGroup(id);
-            }
-        }
-    }
+    SyncAndRenderAll();
 }
 
 void FenceManager::ToggleAllFencesVisible() {
@@ -770,11 +845,13 @@ void FenceManager::FinishInlineRename(FenceWindowEntry& entry, bool commit) {
         return;
     }
 
-    wchar_t buf[MAX_PATH]{};
+    wchar_t buf[4097]{};
     if (commit) {
         GetWindowTextW(entry.renameEditHwnd, buf, static_cast<int>(std::size(buf)));
     }
     const bool wasGroupRename = entry.renamingGroupTitle;
+    const bool wasNote = entry.editingNote;
+    entry.editingNote = false;
     const std::string itemId = entry.renamingItemId;
 
     HWND editToDestroy = entry.renameEditHwnd;
@@ -792,6 +869,14 @@ void FenceManager::FinishInlineRename(FenceWindowEntry& entry, bool commit) {
         return;
     }
 
+    if (wasNote) {
+        if (auto* group = m_model.FindGroup(entry.groupId); group && group->toolId == "note") {
+            group->toolText = buf;
+            RenderGroup(entry.groupId);
+            if (m_callbacks.onModelMutated) m_callbacks.onModelMutated();
+        }
+        return;
+    }
     const std::wstring trimmed = TrimWhitespace(buf);
     if (trimmed.empty()) {
         return;
@@ -816,14 +901,15 @@ void FenceManager::FinishInlineRename(FenceWindowEntry& entry, bool commit) {
     }
 }
 
-void FenceManager::BeginGroupRename(FenceWindowEntry& entry) {
+void FenceManager::BeginGroupRename(FenceWindowEntry& entry, bool editNote) {
     const auto* group = m_model.FindGroup(entry.groupId);
     if (group == nullptr) {
         return;
     }
     FinishInlineRename(entry, false);
 
-    entry.renamingGroupTitle = true;
+    entry.editingNote = editNote;
+    entry.renamingGroupTitle = !editNote;
     entry.renamingItemId.clear();
 
     const float dpi = GetDpiScaleForWindow(entry.hwnd);
@@ -837,12 +923,12 @@ void FenceManager::BeginGroupRename(FenceWindowEntry& entry) {
     entry.renameEditHwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE,
         L"EDIT",
-        group->title.c_str(),
-        WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL,
+        editNote ? group->toolText.c_str() : group->title.c_str(),
+        WS_POPUP | WS_VISIBLE | (editNote ? ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL : ES_AUTOHSCROLL),
         editX,
-        editY,
-        editW,
-        editH,
+        editNote ? entry.pixelRect.top + titleH : editY,
+        editNote ? cardW - static_cast<int>(28 * dpi) : editW,
+        editNote ? entry.pixelRect.bottom - entry.pixelRect.top - titleH - static_cast<int>(12 * dpi) : editH,
         nullptr,
         nullptr,
         m_hInstance,
@@ -861,7 +947,8 @@ void FenceManager::BeginGroupRename(FenceWindowEntry& entry) {
         SetPropW(entry.renameEditHwnd, kPropTargetFenceHwnd, reinterpret_cast<HANDLE>(entry.hwnd));
         SetForegroundWindow(entry.renameEditHwnd);
         SetFocus(entry.renameEditHwnd);
-        SendMessageW(entry.renameEditHwnd, EM_SETSEL, 0, -1);
+        SendMessageW(entry.renameEditHwnd, EM_SETLIMITTEXT, editNote ? 4096 : 128, 0);
+        SendMessageW(entry.renameEditHwnd, EM_SETSEL, editNote ? -1 : 0, -1);
     }
 }
 
@@ -936,7 +1023,7 @@ void FenceManager::ShowItemContextMenu(FenceWindowEntry& entry, const model::Des
             menu.get(),
             MF_STRING | (item.isPinned ? MF_CHECKED : 0),
             kCmdItemTogglePin,
-            L"固定在当前分组（不被自动整理覆盖）");
+            L"固定在当前分组卡片（自动归类时保留）");
 
         wil::unique_hmenu subMove(CreatePopupMenu());
         if (subMove) {
@@ -948,9 +1035,12 @@ void FenceManager::ShowItemContextMenu(FenceWindowEntry& entry, const model::Des
                     ++idx;
                 }
             }
-            if (!moveTargetGroupIds.empty()) {
-                AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(subMove.release()), L"移动到虚拟分组");
+            if (!moveTargetGroupIds.empty()) AppendMenuW(subMove.get(), MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(subMove.get(), MF_STRING, kCmdItemNewCard, L"新建分组卡片并归入…");
+            if (!item.manualGroupId.empty()) {
+                AppendMenuW(subMove.get(), MF_STRING, kCmdItemAuto, L"取消手动归类");
             }
+            AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(subMove.release()), L"手动归类到");
         }
     }
 
@@ -968,6 +1058,18 @@ void FenceManager::ShowItemContextMenu(FenceWindowEntry& entry, const model::Des
     PostMessageW(entry.hwnd, WM_NULL, 0, 0);
 
     switch (cmd) {
+        case kCmdItemNewCard: {
+            const auto itemId = item.itemId;
+            const auto id = m_model.CreateVirtualFence(L"新建分组卡片", m_model.SuggestPlacement(0.24f, 0.36f));
+            m_model.AssignItems({itemId}, id);
+            SyncAndRenderAll();
+            if (m_callbacks.onModelMutated) m_callbacks.onModelMutated();
+            if (m_windows.contains(id)) BeginGroupRename(*m_windows.at(id));
+            return;
+        }
+        case kCmdItemAuto:
+            if (m_model.AssignItems({item.itemId}, {}) && m_callbacks.onModelMutated) m_callbacks.onModelMutated();
+            return;
         case kCmdItemOpen:
             (void)shell::OpenDesktopItem(entry.hwnd, item);
             break;
@@ -1026,13 +1128,31 @@ void FenceManager::ShowFenceContextMenu(FenceWindowEntry& entry, POINT screenPt)
         return;
     }
 
-    AppendMenuW(menu.get(), MF_STRING, kCmdFenceRename, L"重命名卡片... (双击标题栏)");
+    AppendMenuW(menu.get(), MF_STRING, kCmdNewCard, L"添加分组卡片…");
+    wil::unique_hmenu toolsMenu(CreatePopupMenu());
+    UINT toolIndex = 0;
+    for (const auto& def : tools::Catalog()) {
+        AppendMenuW(toolsMenu.get(), MF_STRING, kCmdToolBase + toolIndex++, def.name);
+    }
+    AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(toolsMenu.release()), L"添加工具卡片");
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(
-        menu.get(),
-        MF_STRING,
-        kCmdFenceToggleView,
-        (group->viewMode == model::ViewMode::List) ? L"切换为网格视图" : L"切换为列表视图");
+    if (group->toolId == "note") AppendMenuW(menu.get(), MF_STRING, kCmdEditNote, L"编辑备忘录…");
+    if (!group->locked) {
+        wil::unique_hmenu sizes(CreatePopupMenu());
+        AppendMenuW(sizes.get(), MF_STRING, kCmdSizeBase, L"紧凑");
+        AppendMenuW(sizes.get(), MF_STRING, kCmdSizeBase + 1, L"标准");
+        AppendMenuW(sizes.get(), MF_STRING, kCmdSizeBase + 2, L"宽大");
+        AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(sizes.release()), L"调整大小");
+    }
+    AppendMenuW(menu.get(), MF_STRING, kCmdFenceRename, L"重命名卡片…（双击标题栏）");
+    AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+    if (group->type != model::GroupType::Tool) {
+        AppendMenuW(
+            menu.get(),
+            MF_STRING,
+            kCmdFenceToggleView,
+            (group->viewMode == model::ViewMode::List) ? L"切换为网格视图" : L"切换为列表视图");
+    }
     AppendMenuW(
         menu.get(),
         MF_STRING | (group->rolledUp ? MF_CHECKED : 0),
@@ -1045,7 +1165,7 @@ void FenceManager::ShowFenceContextMenu(FenceWindowEntry& entry, POINT screenPt)
         L"锁定卡片位置和大小");
 
     wil::unique_hmenu sortMenu(CreatePopupMenu());
-    if (sortMenu) {
+    if (sortMenu && group->type != model::GroupType::Tool) {
         AppendMenuW(sortMenu.get(), MF_STRING | (group->sortMode == model::SortMode::Custom ? MF_CHECKED : 0), kCmdFenceSortCustom, L"自定义顺序");
         AppendMenuW(sortMenu.get(), MF_STRING | (group->sortMode == model::SortMode::Name ? MF_CHECKED : 0), kCmdFenceSortName, L"按名称");
         AppendMenuW(sortMenu.get(), MF_STRING | (group->sortMode == model::SortMode::Type ? MF_CHECKED : 0), kCmdFenceSortType, L"按类型");
@@ -1055,23 +1175,50 @@ void FenceManager::ShowFenceContextMenu(FenceWindowEntry& entry, POINT screenPt)
     }
 
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu.get(), MF_STRING, kCmdFencePaste, L"粘贴到此区域 (Ctrl+V)");
+    if (group->type != model::GroupType::Tool) {
+        AppendMenuW(menu.get(), MF_STRING, kCmdFencePaste, L"粘贴到此区域 (Ctrl+V)");
+    }
     if (group->type == model::GroupType::FolderPortal) {
-        AppendMenuW(menu.get(), MF_STRING, kCmdFenceOpenPortalDir, L"在资源管理器中打开门户目录");
+        AppendMenuW(menu.get(), MF_STRING, kCmdFenceOpenPortalDir, L"在资源管理器中打开文件夹");
     }
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
         menu.get(),
         MF_STRING,
         kCmdFenceDelete,
-        (group->type == model::GroupType::FolderPortal) ? L"关闭文件夹窗口（不删除原目录）" : L"删除此卡片（不删除真实文件）");
+        group->type == model::GroupType::Tool ? L"移除卡片" : L"移除卡片（保留原文件）");
 
     SetForegroundWindow(entry.hwnd);
     const UINT cmd = TrackPopupMenuEx(
         menu.get(), TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, entry.hwnd, nullptr);
     PostMessageW(entry.hwnd, WM_NULL, 0, 0);
 
+    if (cmd == kCmdNewCard || (cmd >= kCmdToolBase && cmd - kCmdToolBase < tools::Catalog().size())) {
+        std::string id;
+        if (cmd == kCmdNewCard) {
+            id = m_model.CreateVirtualFence(L"新建分组卡片", m_model.SuggestPlacement(0.24f, 0.36f));
+        } else {
+            const auto& def = tools::Catalog()[cmd - kCmdToolBase];
+            id = m_model.CreateTool(def.id, def.name, m_model.SuggestPlacement(def.width, def.height));
+        }
+        SyncAndRenderAll();
+        if (m_callbacks.onModelMutated) m_callbacks.onModelMutated();
+        if (cmd == kCmdNewCard && m_windows.contains(id)) BeginGroupRename(*m_windows.at(id));
+        return;
+    }
     switch (cmd) {
+        case kCmdEditNote:
+            BeginGroupRename(entry, true);
+            return;
+        case kCmdSizeBase:
+            ResizeGroup(entry.groupId, 0.18f, 0.23f);
+            return;
+        case kCmdSizeBase + 1:
+            ResizeGroup(entry.groupId, 0.24f, 0.40f);
+            return;
+        case kCmdSizeBase + 2:
+            ResizeGroup(entry.groupId, 0.36f, 0.54f);
+            return;
         case kCmdFenceRename:
             BeginGroupRename(entry);
             return;
@@ -1123,6 +1270,9 @@ void FenceManager::ShowFenceContextMenu(FenceWindowEntry& entry, POINT screenPt)
             }
             break;
         case kCmdFenceDelete: {
+            if (group->toolId == "note" && !group->toolText.empty() &&
+                MessageBoxW(entry.hwnd, L"移除备忘录卡片并删除其中的文字？", L"桌面大师",
+                            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
             const std::string idToDelete = entry.groupId;
             if (m_model.DeleteGroup(idToDelete)) {
                 SyncAndRenderAll();
@@ -1156,6 +1306,7 @@ LRESULT CALLBACK FenceManager::FenceWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
     const auto buildHitInput = [&]() -> render::FenceRenderInput {
         render::FenceRenderInput in{};
         in.group = mgr->m_model.FindGroup(entry->groupId);
+        in.tool = &entry->toolView;
         in.items = mgr->m_model.GetOrderedItemsForGroup(entry->groupId);
         in.widthPx = entry->pixelRect.right - entry->pixelRect.left;
         const float dpi = GetDpiScaleForWindow(hwnd);
@@ -1169,6 +1320,40 @@ LRESULT CALLBACK FenceManager::FenceWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
     };
 
     switch (msg) {
+        case WM_SHOWWINDOW:
+            if (!wParam) {
+                KillTimer(hwnd, kToolTimer);
+                entry->refreshMs = 0;
+                entry->toolDirty = true;
+            }
+            break;
+        case WM_TIMER:
+            if (wParam == kToolTimer && entry->refreshMs && IsWindowVisible(hwnd)) {
+                entry->toolDirty = true;
+                mgr->RenderGroup(entry->groupId);
+            }
+            return 0;
+        case WM_SETCURSOR: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const auto region = render::FenceRenderer::HitTest(buildHitInput(), pt).region;
+            LPCWSTR cursor = IDC_ARROW;
+            if (region == render::FenceHitRegion::ResizeBottomRight) cursor = IDC_SIZENWSE;
+            if (region == render::FenceHitRegion::ResizeRight) cursor = IDC_SIZEWE;
+            if (region == render::FenceHitRegion::ResizeBottom) cursor = IDC_SIZENS;
+            if (region == render::FenceHitRegion::ToolButton) cursor = IDC_HAND;
+            SetCursor(LoadCursorW(nullptr, cursor));
+            return TRUE;
+        }
+        case WM_CAPTURECHANGED:
+            if (entry->draggingWindow || entry->resizeMode != render::FenceHitRegion::None) {
+                entry->draggingWindow = false;
+                entry->resizeMode = render::FenceHitRegion::None;
+                entry->pixelRect = entry->dragStartRect;
+                mgr->RenderGroup(entry->groupId);
+            }
+            return 0;
         case WM_WINDOWPOSCHANGING: {
             // Pin top-level desktop fences strictly below normal application windows (at desktop layer)
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
@@ -1225,6 +1410,7 @@ LRESULT CALLBACK FenceManager::FenceWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     entry->resizeMode == render::FenceHitRegion::ResizeBottomRight) {
                     next.bottom = std::max(next.top + kMinFenceH, entry->dragStartRect.bottom + dy);
                 }
+                if (grp) mgr->ConstrainRect(*grp, next, GetDpiScaleForWindow(hwnd));
                 entry->pixelRect = next;
                 mgr->RenderGroup(entry->groupId);
                 return 0;
@@ -1280,6 +1466,15 @@ LRESULT CALLBACK FenceManager::FenceWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 return 0;
             }
 
+            if (hit.region == render::FenceHitRegion::ToolButton) {
+                const auto* def = tools::Find(grp->toolId);
+                if (def && def->click) {
+                    def->click(entry->toolState, hit.itemIndex, GetTickCount64());
+                    entry->toolDirty = true;
+                    mgr->RenderGroup(entry->groupId);
+                }
+                return 0;
+            }
             if (hit.region == render::FenceHitRegion::RollUpButton) {
                 (void)mgr->m_model.SetGroupRolledUp(entry->groupId, !grp->rolledUp);
                 entry->hoverExpanded = false;
@@ -1352,6 +1547,10 @@ LRESULT CALLBACK FenceManager::FenceWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             const POINT clientPt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             const auto in = buildHitInput();
             const auto hit = render::FenceRenderer::HitTest(in, clientPt);
+            if (in.group && in.group->toolId == "note" && hit.region == render::FenceHitRegion::ContentEmpty) {
+                mgr->BeginGroupRename(*entry, true);
+                return 0;
+            }
             if (hit.region == render::FenceHitRegion::TitleBar && in.group != nullptr) {
                 mgr->BeginGroupRename(*entry);
                 return 0;
@@ -1484,7 +1683,7 @@ LRESULT CALLBACK FenceManager::FenceWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             }
             if (ctrlDown && wParam == 'V') {
                 const auto* grp = mgr->m_model.FindGroup(entry->groupId);
-                if (grp != nullptr) {
+                if (grp && grp->type != model::GroupType::Tool) {
                     const std::wstring dst = (grp->type == model::GroupType::FolderPortal)
                         ? grp->portalCurrentDirectory
                         : shell::GetUserDesktopPath().wstring();

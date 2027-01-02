@@ -18,17 +18,30 @@ using WinRT.Interop;
 
 namespace DeskMasterUI;
 
-public sealed partial class DesktopCardRow : ObservableObject
+public sealed record DesktopCardRow
 {
     public string GroupId { get; init; } = string.Empty;
     public string CardType { get; init; } = "virtual";
     public int ItemCount { get; init; }
+    public string ToolId { get; init; } = "";
+    public bool Locked { get; init; }
+    public double WidthRatio { get; init; }
+    public double HeightRatio { get; init; }
 
-    [ObservableProperty]
-    private string _editableTitle = string.Empty;
-
-    public string IconGlyph => CardType == "portal" ? "\uE8F4" : "\uE80F";
-    public string MetaBadge => CardType == "portal" ? $"文件夹窗口 · {ItemCount} 项" : $"桌面卡片 · {ItemCount} 项";
+    public string Title { get; init; } = "";
+    public string IconGlyph => CardType switch { "portal" => "\uE8B7", "tool" => "\uE90F", _ => "\uE8A9" };
+    public SolidColorBrush IconBrush => new(CardType switch
+    {
+        "portal" => Windows.UI.Color.FromArgb(255, 255, 209, 139),
+        "tool" => Windows.UI.Color.FromArgb(255, 188, 165, 255),
+        _ => Windows.UI.Color.FromArgb(255, 136, 201, 255)
+    });
+    public string MetaBadge => CardType switch
+    {
+        "portal" => $"文件夹卡片 · {ItemCount} 项",
+        "tool" => "工具卡片",
+        _ => $"分组卡片 · {ItemCount} 项"
+    };
 }
 
 public sealed class VirtualPreviewRow
@@ -78,7 +91,7 @@ public sealed partial class WallpaperAreaItem : ObservableObject
     [ObservableProperty]
     private string _imagePath = string.Empty;
 
-    public string ImageDisplay => string.IsNullOrEmpty(ImagePath) ? "点击右侧「为选中区块挑选图片」选择美图" : Path.GetFileName(ImagePath);
+    public string ImageDisplay => string.IsNullOrEmpty(ImagePath) ? "点击「选择图片」设置区块图片" : Path.GetFileName(ImagePath);
 
     partial void OnImagePathChanged(string value) => OnPropertyChanged(nameof(ImageDisplay));
 }
@@ -105,19 +118,26 @@ public sealed partial class MainViewModel : ObservableObject
     private string _liveStatusBadge = "桌面守护运行中";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CardMessageVisibility))]
     private string _cardActionMessage = string.Empty;
+    public Visibility CardMessageVisibility => string.IsNullOrEmpty(CardActionMessage) ? Visibility.Collapsed : Visibility.Visible;
 
     [ObservableProperty]
-    private string _organizeStatusMessage = "选择下方任意整理方式：推荐先使用「智能卡片归类」，完全不移动电脑里的真实文件。";
+    [NotifyPropertyChangedFor(nameof(OrganizeMessageVisibility))]
+    private string _organizeStatusMessage = string.Empty;
+    public Visibility OrganizeMessageVisibility => string.IsNullOrEmpty(OrganizeStatusMessage) ? Visibility.Collapsed : Visibility.Visible;
 
     [ObservableProperty]
-    private string _historyStatusMessage = "如果你执行过「真实归档进文件夹」，可以在这里随时一键还原。";
+    private string _archiveStatusMessage = string.Empty;
 
     [ObservableProperty]
-    private string _wallpaperStatusMessage = "选好布局并给每个区块挑一张图，桌面大师会离线合成为高清壁纸，零常驻耗电。";
+    private string _historyStatusMessage = "选择归档记录，预览并还原文件。";
 
     [ObservableProperty]
-    private string _settingsStatusMessage = "点击任意主题卡片即可实时切换桌面外观，支持工作 / 游戏 / 投屏快捷场景。";
+    private string _wallpaperStatusMessage = "选择布局模板，为每个区块选择图片，然后点击「应用壁纸」。";
+
+    [ObservableProperty]
+    private string _settingsStatusMessage = "选择主题即可应用。切换场景或调整背景模糊和圆角，请使用下方设置。";
 
     public ObservableCollection<DesktopCardRow> DesktopCards { get; } = new();
     public ObservableCollection<VirtualPreviewRow> VirtualPreviewItems { get; } = new();
@@ -134,6 +154,9 @@ public sealed partial class MainViewModel : ObservableObject
     public string ActiveMonitorId { get; set; } = "default-primary";
     public int ActiveMonitorWidth { get; set; } = 1920;
     public int ActiveMonitorHeight { get; set; } = 1080;
+    public bool StaticBlurEnabled { get; private set; } = true;
+    public int StaticBlurRadius { get; private set; } = 14;
+    public double CornerRadius { get; private set; } = 22;
     public string SelectedThemeId { get; set; } = "theme-ios-liquid-glass";
 
     public static string GetFriendlyThemeName(string themeId)
@@ -141,113 +164,87 @@ public sealed partial class MainViewModel : ObservableObject
         return ThemeDisplayNames.TryGetValue(themeId, out string? name) ? name : themeId;
     }
 
-    public async Task RefreshAllAsync(string? pipeName, string? smokeReportPath = null)
+    // Keep pipe I/O and JSON decoding independent of the window's dispatcher.
+    // The first request can run while WinUI is building the navigation shell.
+    internal sealed record Snapshot(string State, List<DesktopCardRow>? Cards);
+
+    internal static async Task<Snapshot> ReadSnapshotAsync(string pipeName, bool includeCards)
     {
-        string engineJson = string.Empty;
-        try
-        {
-            _ = EngineNative.GetApiVersion();
-            _ = EngineNative.GetVersionString();
-            engineJson = EngineNative.RunSelfCheck();
-        }
-        catch
-        {
-            engineJson = string.Empty;
-        }
+        var client = new IpcPipeClient(pipeName);
+        string state = await client.SendRequestAsync("""{"method":"core.getRuntimeState"}""").ConfigureAwait(false);
+        var cards = includeCards ? await ReadCardsAsync(client).ConfigureAwait(false) : null;
+        return new Snapshot(state, cards);
+    }
 
-        string coreJson = string.Empty;
-        if (!string.IsNullOrWhiteSpace(pipeName))
+    internal void ApplySnapshot(Snapshot snapshot)
+    {
+        using var stateDoc = JsonDocument.Parse(snapshot.State);
+        var root = stateDoc.RootElement;
+        int groupCount = root.GetProperty("groupCount").GetInt32();
+        int itemCount = root.GetProperty("itemCount").GetInt32();
+        SelectedThemeId = root.GetProperty("activeThemeId").GetString() ?? "theme-ios-liquid-glass";
+        bool fencesVis = root.GetProperty("fencesVisible").GetBoolean();
+        if (root.TryGetProperty("staticBlurEnabled", out var blur)) StaticBlurEnabled = blur.GetBoolean();
+        if (root.TryGetProperty("staticBlurRadiusPx", out var radius)) StaticBlurRadius = radius.GetInt32();
+        if (root.TryGetProperty("groupCornerRadiusDip", out var corner)) CornerRadius = corner.GetDouble();
+        string theme = GetFriendlyThemeName(SelectedThemeId);
+        ActiveThemeBadge = $"当前主题：{theme}";
+        LiveStatusBadge = fencesVis ? "桌面卡片已显示" : "桌面卡片已隐藏";
+        HomeSummaryLine = $"共 {groupCount} 张卡片  ·  {itemCount} 个图标与文件  ·  {theme}";
+        if (snapshot.Cards != null) ApplyCards(snapshot.Cards);
+    }
+
+    private void ApplyCards(List<DesktopCardRow> cards)
+    {
+        // Preserve existing controls when refreshing the same desktop.
+        for (int i = 0; i < cards.Count; i++)
         {
-            try
-            {
-                var client = new IpcPipeClient(pipeName);
-                coreJson = await client.SendRequestAsync("""{"method":"core.getRuntimeState"}""", requestId: 1);
-                using var stateDoc = JsonDocument.Parse(coreJson);
-                var root = stateDoc.RootElement;
-                int groupCount = root.TryGetProperty("groupCount", out var gc) ? gc.GetInt32() : 0;
-                int itemCount = root.TryGetProperty("itemCount", out var ic) ? ic.GetInt32() : 0;
-                string themeId = root.TryGetProperty("activeThemeId", out var tid) ? (tid.GetString() ?? "theme-ios-liquid-glass") : "theme-ios-liquid-glass";
-                bool fencesVis = root.TryGetProperty("fencesVisible", out var fv) && fv.GetBoolean();
-
-                SelectedThemeId = themeId;
-                ActiveThemeBadge = $"当前主题：{GetFriendlyThemeName(themeId)}";
-                LiveStatusBadge = fencesVis ? "桌面卡片已显示" : "桌面卡片已隐藏";
-                HomeSummaryLine = $"你的桌面共有 {groupCount} 张卡片，收纳了 {itemCount} 个常用图标与文件。双击桌面空白处可快速显隐全部卡片。";
-
-                string monJson = await client.SendRequestAsync("""{"method":"wallpaper.getMonitors"}""", requestId: 2);
-                using var monDoc = JsonDocument.Parse(monJson);
-                if (monDoc.RootElement.TryGetProperty("monitors", out var mons) && mons.GetArrayLength() > 0)
-                {
-                    var m0 = mons[0];
-                    ActiveMonitorId = m0.GetProperty("monitorId").GetString() ?? "default-primary";
-                    ActiveMonitorWidth = m0.GetProperty("widthPx").GetInt32();
-                    ActiveMonitorHeight = m0.GetProperty("heightPx").GetInt32();
-                }
-
-                await RefreshCardsListAsync(pipeName);
-            }
-            catch
-            {
-                LiveStatusBadge = "未连接到主程序";
-                HomeSummaryLine = "当前以独立预览模式打开。请先运行「桌面大师 (DeskMasterCore.exe)」，再从右下角托盘图标打开本界面。";
-            }
+            if (i >= DesktopCards.Count) DesktopCards.Add(cards[i]);
+            else if (DesktopCards[i] != cards[i]) DesktopCards[i] = cards[i];
         }
-        else
-        {
-            LiveStatusBadge = "独立预览模式";
-            HomeSummaryLine = "当前以独立模式打开。建议先启动桌面大师主程序，再从桌面右键或托盘图标打开设置中心。";
-        }
-
-        if (!string.IsNullOrEmpty(smokeReportPath))
-        {
-            var report = new
-            {
-                engine = string.IsNullOrEmpty(engineJson) ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(engineJson),
-                coreRuntime = string.IsNullOrEmpty(coreJson) ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(coreJson),
-            };
-            File.WriteAllText(smokeReportPath, JsonSerializer.Serialize(report));
-        }
+        while (DesktopCards.Count > cards.Count) DesktopCards.RemoveAt(DesktopCards.Count - 1);
     }
 
     public async Task RefreshCardsListAsync(string? pipeName)
     {
-        if (string.IsNullOrWhiteSpace(pipeName))
-        {
-            return;
-        }
-        var client = new IpcPipeClient(pipeName);
-        string resp = await client.SendRequestAsync("""{"method":"group.list"}""", requestId: 3);
-        using var doc = JsonDocument.Parse(resp);
-        if (!doc.RootElement.TryGetProperty("groups", out var groupsEl))
-        {
-            return;
-        }
+        if (!string.IsNullOrWhiteSpace(pipeName))
+            ApplyCards(await ReadCardsAsync(new IpcPipeClient(pipeName)));
+    }
 
-        DesktopCards.Clear();
+    private static async Task<List<DesktopCardRow>> ReadCardsAsync(IpcPipeClient client)
+    {
+        string resp = await client.SendRequestAsync("""{"method":"group.list"}""", requestId: 3).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(resp);
+        var groupsEl = doc.RootElement.GetProperty("groups");
+        var cards = new List<DesktopCardRow>(groupsEl.GetArrayLength());
         foreach (var g in groupsEl.EnumerateArray())
         {
-            DesktopCards.Add(new DesktopCardRow
+            cards.Add(new DesktopCardRow
             {
                 GroupId = g.GetProperty("id").GetString() ?? "",
-                EditableTitle = g.GetProperty("title").GetString() ?? "",
+                Title = g.GetProperty("title").GetString() ?? "",
                 CardType = g.GetProperty("type").GetString() ?? "virtual",
                 ItemCount = g.GetProperty("itemCount").GetInt32(),
+                ToolId = g.TryGetProperty("toolId", out var tool) ? tool.GetString() ?? "" : "",
+                Locked = g.GetProperty("locked").GetBoolean(),
+                WidthRatio = g.TryGetProperty("width", out var w) ? w.GetDouble() : 0.24,
+                HeightRatio = g.TryGetProperty("height", out var h) ? h.GetDouble() : 0.40,
             });
         }
+        return cards;
     }
 }
 
 public sealed partial class MainWindow : Window
 {
-    private readonly string? _pipeName;
-    public MainViewModel ViewModel { get; } = new();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
 
     public MainWindow(string? pipeName = null, string initialRoute = "home", string? smokeReportPath = null)
     {
-        _pipeName = pipeName;
-        InitializeComponent();
-
-        // iOS Liquid Glass translucent backdrop: prefer DesktopAcrylicBackdrop over Mica
+        Title = "桌面大师";
+        var view = new MainWindowContent(this, pipeName, initialRoute, smokeReportPath);
+        Content = view;
         if (DesktopAcrylicController.IsSupported())
         {
             SystemBackdrop = new DesktopAcrylicBackdrop();
@@ -258,21 +255,107 @@ public sealed partial class MainWindow : Window
         }
 
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
-        AppWindow.Resize(new SizeInt32(1100, 760));
-        LoadWallpaperTemplate("3-asymmetric");
+        SetTitleBar(view.TitleBar);
+        var area = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
+            AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
+        double scale = GetDpiForWindow(WindowNative.GetWindowHandle(this)) / 96.0;
+        int width = Math.Min((int)(1100 * scale), (int)(area.Width * 0.94));
+        int height = Math.Min((int)(760 * scale), (int)(area.Height * 0.94));
+        AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - width) / 2,
+            area.Y + (area.Height - height) / 2, width, height));
+    }
+}
 
+// UserControl owns the XAML namescope required for resolving deferred panels.
+public sealed partial class MainWindowContent : UserControl
+{
+    private readonly Window _window;
+    private readonly string? _pipeName;
+    public MainViewModel ViewModel { get; } = new();
+    internal UIElement TitleBar => AppTitleBar;
+
+    internal MainWindowContent(Window window, string? pipeName, string initialRoute, string? smokeReportPath)
+    {
+        _window = window;
+        _pipeName = pipeName;
+        _smokeReportPath = smokeReportPath;
         string normalized = NormalizeRoute(initialRoute);
+        if (!string.IsNullOrWhiteSpace(pipeName) && normalized is "home" or "themes")
+        {
+            _initialSnapshot = Task.Run(() => MainViewModel.ReadSnapshotAsync(pipeName, normalized == "home"));
+        }
+        InitializeComponent();
+        // SelectionChanged may fire synchronously or after activation. Only one
+        // navigation owns the initial refresh and any optional diagnostics.
         SelectNavItem(normalized);
-        ShowPanel(normalized);
-
-        _ = InitializeAsync(smokeReportPath);
+        Navigate(normalized);
     }
 
-    private async Task InitializeAsync(string? smokeReportPath)
+    private FrameworkElement? _activePanel;
+    private Task<MainViewModel.Snapshot>? _initialSnapshot;
+    private string? _smokeReportPath;
+    private int _refreshVersion;
+
+    private async Task RefreshHomeAsync(bool includeCards = true)
     {
-        await ViewModel.RefreshAllAsync(_pipeName, smokeReportPath);
+        int version = ++_refreshVersion;
+        var initial = _initialSnapshot;
+        _initialSnapshot = null;
+        var report = _smokeReportPath;
+        _smokeReportPath = null;
+        string? state = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_pipeName))
+            {
+                var snapshot = await (initial ?? MainViewModel.ReadSnapshotAsync(_pipeName, includeCards));
+                state = snapshot.State;
+                if (version == _refreshVersion)
+                {
+                    ViewModel.ApplySnapshot(snapshot);
+                    if (ThemesPanel != null)
+                    {
+                        StaticBlurSwitch.IsOn = ViewModel.StaticBlurEnabled;
+                        BlurRadiusSlider.Value = ViewModel.StaticBlurRadius;
+                        ThemeCornerSlider.Value = ViewModel.CornerRadius;
+                    }
+                }
+            }
+            else
+            {
+                ViewModel.LiveStatusBadge = "独立预览模式";
+                ViewModel.HomeSummaryLine = "请先启动桌面大师主程序，再从托盘打开设置。";
+            }
+        }
+        catch (Exception)
+        {
+            if (version == _refreshVersion)
+            {
+                ViewModel.LiveStatusBadge = "未连接到主程序";
+                ViewModel.HomeSummaryLine = "无法读取桌面。请检查主程序后刷新。";
+            }
+        }
         UpdateEmptyStateHints();
+        if (report != null) await Task.Run(() => WriteSmokeReport(report, state));
+    }
+
+    // Only explicit smoke tests load the diagnostic DLL at startup.
+    private static void WriteSmokeReport(string path, string? state)
+    {
+        JsonElement? engine = null;
+        try
+        {
+            _ = EngineNative.GetApiVersion();
+            _ = EngineNative.GetVersionString();
+            engine = JsonSerializer.Deserialize<JsonElement>(EngineNative.RunSelfCheck());
+        }
+        catch (Exception) { /* A null diagnostic result signals failure to the harness. */ }
+        var report = new
+        {
+            engine,
+            coreRuntime = state == null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(state)
+        };
+        File.WriteAllText(path, JsonSerializer.Serialize(report));
     }
 
     private static string NormalizeRoute(string route)
@@ -280,68 +363,99 @@ public sealed partial class MainWindow : Window
         return route.ToLowerInvariant() switch
         {
             "organize" => "organize",
+            "archive" => "archive",
             "themes" or "settings" => "themes",
             "wallpaper" => "wallpaper",
             "history" => "history",
+            "backup" => "backup",
             _ => "home",
         };
     }
 
-    private void SelectNavItem(string normalizedRoute)
+    internal void SelectNavItem(string normalizedRoute)
     {
         NavView.SelectedItem = normalizedRoute switch
         {
             "organize" => NavOrganize,
+            "archive" => NavArchive,
             "themes" => NavThemes,
             "wallpaper" => NavWallpaper,
             "history" => NavHistory,
+            "backup" => NavBackup,
             _ => NavHome,
         };
     }
 
-    private void ShowPanel(string normalizedRoute)
+    private void Navigate(string route)
     {
-        HomePanel.Visibility = (normalizedRoute == "home") ? Visibility.Visible : Visibility.Collapsed;
-        OrganizePanel.Visibility = (normalizedRoute == "organize") ? Visibility.Visible : Visibility.Collapsed;
-        ThemesPanel.Visibility = (normalizedRoute == "themes") ? Visibility.Visible : Visibility.Collapsed;
-        WallpaperPanel.Visibility = (normalizedRoute == "wallpaper") ? Visibility.Visible : Visibility.Collapsed;
-        HistoryPanel.Visibility = (normalizedRoute == "history") ? Visibility.Visible : Visibility.Collapsed;
+        string name = route switch
+        {
+            "organize" => nameof(OrganizePanel),
+            "archive" => nameof(ArchivePanel),
+            "history" => nameof(HistoryPanel),
+            "themes" => nameof(ThemesPanel),
+            "wallpaper" => nameof(WallpaperPanel),
+            "backup" => nameof(BackupPanel),
+            _ => nameof(HomePanel)
+        };
+        if (_activePanel?.Name == name) return;
+        if (WallpaperPanel != null && _activePanel == WallpaperPanel)
+            WallpaperPreviewImage.Source = null;
+        if (_activePanel != null) _activePanel.Visibility = Visibility.Collapsed;
+        // FindName realizes only the requested x:Load subtree. Keep editor
+        // controls on subsequent visits so unfinished changes are preserved.
+        _activePanel = (FrameworkElement)FindName(name);
+        _activePanel.Visibility = Visibility.Visible;
+        UpdateEmptyStateHints();
+
+        switch (route)
+        {
+            case "home": _ = RefreshHomeAsync(); return;
+            case "themes": _ = RefreshHomeAsync(includeCards: false); return;
+            case "history": _ = LoadHistoryAsync(); break;
+            case "backup": _ = RefreshBackupStatusAsync(); break;
+            case "wallpaper": _ = OpenWallpaperAsync(); break;
+        }
+        if (_smokeReportPath != null) _ = RefreshHomeAsync(includeCards: false);
     }
 
     private void UpdateEmptyStateHints()
     {
-        CardsEmptyHint.Visibility = ViewModel.DesktopCards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        VirtualPreviewEmptyHint.Visibility = ViewModel.VirtualPreviewItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        PhysicalPreviewEmptyHint.Visibility = ViewModel.PhysicalPreviewItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        HistoryEmptyHint.Visibility = ViewModel.HistoryBatches.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        UndoPreviewEmptyHint.Visibility = ViewModel.UndoPreviewItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        static void ShowIfEmpty(TextBlock? hint, int count)
+        {
+            if (hint != null) hint.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        ShowIfEmpty(CardsEmptyHint, ViewModel.DesktopCards.Count);
+        ShowIfEmpty(VirtualPreviewEmptyHint, ViewModel.VirtualPreviewItems.Count);
+        ShowIfEmpty(PhysicalPreviewEmptyHint, ViewModel.PhysicalPreviewItems.Count);
+        ShowIfEmpty(HistoryEmptyHint, ViewModel.HistoryBatches.Count);
+        ShowIfEmpty(UndoPreviewEmptyHint, ViewModel.UndoPreviewItems.Count);
     }
 
     private void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
-        if (args.SelectedItem is NavigationViewItem item && item.Tag is string tag)
-        {
-            string normalized = NormalizeRoute(tag);
-            ShowPanel(normalized);
-            if (normalized == "history")
-            {
-                _ = LoadHistoryAsync();
-            }
-            else if (normalized == "wallpaper")
-            {
-                RenderWallpaperPreviewLocal();
-            }
-            else if (normalized == "home")
-            {
-                _ = RefreshHomeAsync();
-            }
-        }
+        if (args.SelectedItem is NavigationViewItem { Tag: string tag }) Navigate(NormalizeRoute(tag));
     }
 
-    private async Task RefreshHomeAsync()
+    private async Task OpenWallpaperAsync()
     {
-        await ViewModel.RefreshAllAsync(_pipeName);
-        UpdateEmptyStateHints();
+        if (ViewModel.WallpaperAreas.Count == 0) LoadWallpaperTemplate("3-asymmetric");
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_pipeName))
+            {
+                using var doc = await SendCoreIpcAsync("""{"method":"wallpaper.getMonitors"}""");
+                if (doc != null && doc.RootElement.TryGetProperty("monitors", out var monitors) && monitors.GetArrayLength() > 0)
+                {
+                    var monitor = monitors[0];
+                    ViewModel.ActiveMonitorId = monitor.GetProperty("monitorId").GetString() ?? "default-primary";
+                    ViewModel.ActiveMonitorWidth = monitor.GetProperty("widthPx").GetInt32();
+                    ViewModel.ActiveMonitorHeight = monitor.GetProperty("heightPx").GetInt32();
+                }
+            }
+        }
+        catch (Exception ex) { ViewModel.WallpaperStatusMessage = $"读取显示器失败：{ex.Message}"; }
+        if (_activePanel == WallpaperPanel) RenderWallpaperPreviewLocal();
     }
 
     private async Task<JsonDocument?> SendCoreIpcAsync(string payloadJson)
@@ -351,6 +465,7 @@ public sealed partial class MainWindow : Window
             const string msg = "尚未连接到桌面大师主程序，请从右下角托盘图标打开本界面。";
             ViewModel.CardActionMessage = msg;
             ViewModel.OrganizeStatusMessage = msg;
+            ViewModel.ArchiveStatusMessage = msg;
             ViewModel.HistoryStatusMessage = msg;
             ViewModel.WallpaperStatusMessage = msg;
             ViewModel.SettingsStatusMessage = msg;
@@ -367,16 +482,7 @@ public sealed partial class MainWindow : Window
 
     private void OnQuickJumpClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button btn && btn.Tag is string tag)
-        {
-            string normalized = NormalizeRoute(tag);
-            SelectNavItem(normalized);
-            ShowPanel(normalized);
-            if (normalized == "wallpaper")
-            {
-                RenderWallpaperPreviewLocal();
-            }
-        }
+        if (sender is Button { Tag: string tag }) SelectNavItem(NormalizeRoute(tag));
     }
 
     private async void OnToggleAllFencesClick(object sender, RoutedEventArgs e)
@@ -401,7 +507,8 @@ public sealed partial class MainWindow : Window
         {
             using var doc = await SendCoreIpcAsync("""{"method":"desktop.restoreSystem"}""");
             if (doc is null) return;
-            ViewModel.CardActionMessage = "已恢复 Windows 原生桌面图标显示。";
+            await RefreshHomeAsync();
+            ViewModel.CardActionMessage = "已恢复 Windows 桌面图标。";
         }
         catch (Exception ex)
         {
@@ -413,17 +520,17 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            string defaultName = $"我的卡片 {ViewModel.DesktopCards.Count + 1}";
-            string req = JsonSerializer.Serialize(new { method = "group.createVirtual", title = defaultName });
-            using var doc = await SendCoreIpcAsync(req);
-            if (doc is null) return;
-            await Task.Delay(80);
-            await RefreshHomeAsync();
-            ViewModel.CardActionMessage = $"已新建卡片「{defaultName}」，你可以直接在下方修改它的名字。";
+            var name = new TextBox { PlaceholderText = "例如：开发工具", MaxLength = 128, Header = "卡片名称" };
+            var dialog = CardDialog("添加分组卡片", name, "添加");
+            dialog.IsPrimaryButtonEnabled = false;
+            name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(name.Text);
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            string title = name.Text.Trim();
+            await ApplyCardActionAsync(new { method = "group.createVirtual", title }, $"已添加分组卡片「{title}」。");
         }
         catch (Exception ex)
         {
-            ViewModel.CardActionMessage = $"新建卡片失败：{ex.Message}";
+            ViewModel.CardActionMessage = $"添加分组卡片失败：{ex.Message}";
         }
     }
 
@@ -432,26 +539,17 @@ public sealed partial class MainWindow : Window
         try
         {
             var picker = new FolderPicker();
-            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(_window));
             picker.FileTypeFilter.Add("*");
             var folder = await picker.PickSingleFolderAsync();
             if (folder is null) return;
 
-            string req = JsonSerializer.Serialize(new
-            {
-                method = "group.createPortal",
-                title = folder.Name,
-                directory = folder.Path,
-            });
-            using var doc = await SendCoreIpcAsync(req);
-            if (doc is null) return;
-            await Task.Delay(100);
-            await RefreshHomeAsync();
-            ViewModel.CardActionMessage = $"已将文件夹「{folder.Name}」映射到桌面卡片，文件原位不动。";
+            await ApplyCardActionAsync(new { method = "group.createPortal", title = folder.Name, directory = folder.Path },
+                $"已添加文件夹卡片「{folder.Name}」。");
         }
         catch (Exception ex)
         {
-            ViewModel.CardActionMessage = $"添加文件夹窗口失败：{ex.Message}";
+            ViewModel.CardActionMessage = $"添加文件夹卡片失败：{ex.Message}";
         }
     }
 
@@ -461,50 +559,36 @@ public sealed partial class MainWindow : Window
         DesktopCardRow? card = ViewModel.DesktopCards.FirstOrDefault(c => c.GroupId == groupId);
         if (card is null) return;
 
-        string trimmed = card.EditableTitle.Trim();
-        if (string.IsNullOrEmpty(trimmed))
-        {
-            ViewModel.CardActionMessage = "卡片名字不能为空，请输入一个新的名字。";
-            return;
-        }
-
         try
         {
-            string req = JsonSerializer.Serialize(new
-            {
-                method = "group.rename",
-                groupId,
-                newTitle = trimmed,
-            });
-            using var doc = await SendCoreIpcAsync(req);
-            if (doc is null) return;
-            bool ok = doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
-            ViewModel.CardActionMessage = ok
-                ? $"卡片已成功改名为「{trimmed}」，桌面已即时更新！"
-                : "改名未能保存，请点击刷新后重试。";
+            var name = new TextBox { Text = card.Title, MaxLength = 128, Header = "卡片名称" };
+            var dialog = CardDialog("重命名卡片", name, "保存");
+            dialog.IsPrimaryButtonEnabled = false;
+            name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled =
+                !string.IsNullOrWhiteSpace(name.Text) && name.Text.Trim() != card.Title;
+            dialog.Opened += (_, _) => name.SelectAll();
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            string newTitle = name.Text.Trim();
+            await ApplyCardActionAsync(new { method = "group.rename", groupId, newTitle }, $"已重命名为「{newTitle}」。");
         }
-        catch (Exception ex)
-        {
-            ViewModel.CardActionMessage = $"改名失败：{ex.Message}";
-        }
+        catch (Exception ex) { ViewModel.CardActionMessage = $"重命名失败：{ex.Message}"; }
     }
 
     private async void OnDeleteCardClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button btn || btn.Tag is not string groupId) return;
+        if (sender is not Button { Tag: string groupId }) return;
+        var card = ViewModel.DesktopCards.FirstOrDefault(c => c.GroupId == groupId);
+        if (card is null) return;
         try
         {
-            string req = JsonSerializer.Serialize(new { method = "group.delete", groupId });
-            using var doc = await SendCoreIpcAsync(req);
-            if (doc is null) return;
-            await Task.Delay(80);
-            await RefreshHomeAsync();
-            ViewModel.CardActionMessage = "已移除该桌面卡片（你的真实文件完好无损）。";
+            var message = card.ToolId == "note" ? "移除后，备忘录中的文字也会被删除。" :
+                card.CardType == "tool" ? "移除后，工具的当前状态将丢失。" : "仅移除卡片，文件和文件夹会保留在原位置。";
+            var dialog = CardDialog($"移除「{card.Title}」？", new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap }, "移除");
+            dialog.DefaultButton = ContentDialogButton.Close;
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            await ApplyCardActionAsync(new { method = "group.delete", groupId }, $"已移除「{card.Title}」。");
         }
-        catch (Exception ex)
-        {
-            ViewModel.CardActionMessage = $"删除卡片失败：{ex.Message}";
-        }
+        catch (Exception ex) { ViewModel.CardActionMessage = $"移除卡片失败：{ex.Message}"; }
     }
 
     // ---- Organize & History Handlers ----
@@ -513,10 +597,11 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            await ViewModel.RefreshCardsListAsync(_pipeName);
             using var doc = await SendCoreIpcAsync("""{"method":"organize.previewVirtual"}""");
             if (doc is null) return;
 
-            var nameLookup = ViewModel.DesktopCards.ToDictionary(c => c.GroupId, c => c.EditableTitle);
+            var nameLookup = ViewModel.DesktopCards.ToDictionary(c => c.GroupId, c => c.Title);
             ViewModel.VirtualPreviewItems.Clear();
             foreach (var el in doc.RootElement.GetProperty("items").EnumerateArray())
             {
@@ -530,7 +615,7 @@ public sealed partial class MainWindow : Window
                 });
             }
             int changed = doc.RootElement.GetProperty("changedCount").GetInt32();
-            ViewModel.OrganizeStatusMessage = $"归类效果已生成：共 {ViewModel.VirtualPreviewItems.Count} 个项目，其中 {changed} 个将调整到更合适的卡片（不移动真实文件）。";
+            ViewModel.OrganizeStatusMessage = $"共 {ViewModel.VirtualPreviewItems.Count} 项，预计调整 {changed} 项。";
             UpdateEmptyStateHints();
         }
         catch (Exception ex)
@@ -545,8 +630,9 @@ public sealed partial class MainWindow : Window
         {
             using var doc = await SendCoreIpcAsync("""{"method":"organize.applyVirtual"}""");
             if (doc is null) return;
+            ViewModel.VirtualPreviewItems.Clear();
             ViewModel.LastVirtualSnapshotId = doc.RootElement.GetProperty("snapshotId").GetString() ?? "";
-            ViewModel.OrganizeStatusMessage = "已完成桌面卡片智能归类！所有文件都在原位置，随时可点击「撤回上次」恢复。";
+            ViewModel.OrganizeStatusMessage = "已应用自动归类。点击「撤销归类」可恢复上次布局。";
             await RefreshHomeAsync();
         }
         catch (Exception ex)
@@ -563,11 +649,16 @@ public sealed partial class MainWindow : Window
             using var doc = await SendCoreIpcAsync(req);
             if (doc is null) return;
             bool ok = doc.RootElement.GetProperty("ok").GetBoolean();
-            ViewModel.OrganizeStatusMessage = ok ? "已撤回上次卡片归类，恢复原布局。" : "当前没有可撤回的归类记录。";
+            if (ok)
+            {
+                ViewModel.VirtualPreviewItems.Clear();
+                await RefreshHomeAsync();
+            }
+            ViewModel.OrganizeStatusMessage = ok ? "已撤销上次自动归类。" : "暂无可撤销的自动归类记录。";
         }
         catch (Exception ex)
         {
-            ViewModel.OrganizeStatusMessage = $"撤回失败：{ex.Message}";
+            ViewModel.OrganizeStatusMessage = $"撤销归类失败：{ex.Message}";
         }
     }
 
@@ -599,12 +690,12 @@ public sealed partial class MainWindow : Window
 
             int execCount = doc.RootElement.GetProperty("executableCount").GetInt32();
             int conflictCount = doc.RootElement.GetProperty("conflictCount").GetInt32();
-            ViewModel.OrganizeStatusMessage = $"归档清单已生成：可归档 {execCount} 项、同名冲突自动跳过 {conflictCount} 项。核对无误后勾选下方确认框即可执行。";
+            ViewModel.ArchiveStatusMessage = $"归档清单已生成：可归档 {execCount} 项、同名冲突自动跳过 {conflictCount} 项。核对无误后勾选下方确认框即可执行。";
             UpdateEmptyStateHints();
         }
         catch (Exception ex)
         {
-            ViewModel.OrganizeStatusMessage = $"生成归档清单失败：{ex.Message}";
+            ViewModel.ArchiveStatusMessage = $"生成归档清单失败：{ex.Message}";
         }
     }
 
@@ -612,12 +703,12 @@ public sealed partial class MainWindow : Window
     {
         if (PhysicalConfirmCheck.IsChecked != true)
         {
-            ViewModel.OrganizeStatusMessage = "请先勾选下方确认框，确认核对过归档清单。";
+            ViewModel.ArchiveStatusMessage = "请先勾选下方确认框，确认核对过归档清单。";
             return;
         }
         if (string.IsNullOrEmpty(ViewModel.PendingPhysicalBatchId) || string.IsNullOrEmpty(ViewModel.PendingPhysicalConfirmToken))
         {
-            ViewModel.OrganizeStatusMessage = "请先点击「生成归档预览清单」。";
+            ViewModel.ArchiveStatusMessage = "请先点击「预览归档」。";
             return;
         }
 
@@ -641,14 +732,16 @@ public sealed partial class MainWindow : Window
             PhysicalConfirmCheck.IsChecked = false;
             ViewModel.PendingPhysicalConfirmToken = string.Empty;
 
+            ViewModel.PhysicalPreviewItems.Clear();
+            UpdateEmptyStateHints();
             int succ = doc.RootElement.GetProperty("succeeded").GetInt32();
             int skip = doc.RootElement.GetProperty("skipped").GetInt32();
             int fail = doc.RootElement.GetProperty("failed").GetInt32();
-            ViewModel.OrganizeStatusMessage = $"文件归档完成：成功 {succ} 个、跳过 {skip} 个、失败 {fail} 个。可随时在左侧「撤销记录」页一键还原。";
+            ViewModel.ArchiveStatusMessage = $"文件归档完成：成功 {succ} 个、跳过 {skip} 个、失败 {fail} 个。可在「归档记录」中还原。";
         }
         catch (Exception ex)
         {
-            ViewModel.OrganizeStatusMessage = $"执行文件归档失败：{ex.Message}";
+            ViewModel.ArchiveStatusMessage = $"执行文件归档失败：{ex.Message}";
         }
     }
 
@@ -673,13 +766,13 @@ public sealed partial class MainWindow : Window
                 });
             }
             ViewModel.HistoryStatusMessage = ViewModel.HistoryBatches.Count == 0
-                ? "目前还没有真实文件归档记录。"
+                ? "暂无归档记录。"
                 : $"共找到 {ViewModel.HistoryBatches.Count} 条归档记录，选中任意一条可检查并还原。";
             UpdateEmptyStateHints();
         }
         catch (Exception ex)
         {
-            ViewModel.HistoryStatusMessage = $"读取撤销记录失败：{ex.Message}";
+            ViewModel.HistoryStatusMessage = $"读取归档记录失败：{ex.Message}";
         }
     }
 
@@ -728,7 +821,7 @@ public sealed partial class MainWindow : Window
     {
         if (string.IsNullOrEmpty(ViewModel.PendingUndoBatchId) || string.IsNullOrEmpty(ViewModel.PendingUndoConfirmToken))
         {
-            ViewModel.HistoryStatusMessage = "请先点击「检查选中记录能否还原」。";
+            ViewModel.HistoryStatusMessage = "请先点击「预览还原」。";
             return;
         }
         try
@@ -882,7 +975,7 @@ public sealed partial class MainWindow : Window
     {
         if (WallpaperAreasList.SelectedItem is not WallpaperAreaItem area) return;
         var picker = new FileOpenPicker();
-        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(_window));
         picker.FileTypeFilter.Add(".png");
         picker.FileTypeFilter.Add(".jpg");
         picker.FileTypeFilter.Add(".jpeg");
@@ -917,7 +1010,7 @@ public sealed partial class MainWindow : Window
             if (doc is null) return;
             bool ok = doc.RootElement.GetProperty("ok").GetBoolean();
             ViewModel.WallpaperStatusMessage = ok
-                ? "分块壁纸已成功应用到桌面，卡片液态磨砂背景也已同步更新！"
+                ? "已应用分块壁纸。"
                 : "壁纸应用未能完成，已自动保留系统原壁纸。";
         }
         catch (Exception ex)
@@ -937,7 +1030,7 @@ public sealed partial class MainWindow : Window
             });
             using var doc = await SendCoreIpcAsync(req);
             if (doc is null) return;
-            ViewModel.WallpaperStatusMessage = "桌面卡片已按壁纸分块边界整齐对齐！";
+            ViewModel.WallpaperStatusMessage = "卡片已与壁纸区块对齐。";
         }
         catch (Exception ex)
         {
@@ -976,7 +1069,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    // ---- Theme, Scene Profile & Backup Handlers ----
+    // ---- Theme & Scene Profile Handlers ----
 
     private async void OnSwitchProfileClick(object sender, RoutedEventArgs e)
     {
@@ -1021,7 +1114,7 @@ public sealed partial class MainWindow : Window
 
             string friendly = MainViewModel.GetFriendlyThemeName(tid);
             ViewModel.ActiveThemeBadge = $"当前主题：{friendly}";
-            ViewModel.SettingsStatusMessage = $"桌面卡片已实时换肤为「{friendly}」！";
+            ViewModel.SettingsStatusMessage = $"已应用「{friendly}」主题。";
         }
         catch (Exception ex)
         {
@@ -1044,58 +1137,11 @@ public sealed partial class MainWindow : Window
             using var doc = await SendCoreIpcAsync(req);
             if (doc is null) return;
             string friendly = MainViewModel.GetFriendlyThemeName(ViewModel.SelectedThemeId);
-            ViewModel.SettingsStatusMessage = $"已将微调参数应用到「{friendly}」主题。";
+            ViewModel.SettingsStatusMessage = $"已更新「{friendly}」主题设置。";
         }
         catch (Exception ex)
         {
-            ViewModel.SettingsStatusMessage = $"应用微调失败：{ex.Message}";
-        }
-    }
-
-    private async void OnExportConfigClick(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            var picker = new FileSavePicker();
-            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-            picker.FileTypeChoices.Add("桌面大师备份文件", new List<string> { ".json" });
-            picker.SuggestedFileName = "桌面大师-配置备份";
-            var file = await picker.PickSaveFileAsync();
-            if (file is null) return;
-
-            string req = JsonSerializer.Serialize(new { method = "config.exportFile", targetPath = file.Path });
-            using var doc = await SendCoreIpcAsync(req);
-            if (doc is null) return;
-            ViewModel.SettingsStatusMessage = doc.RootElement.GetProperty("ok").GetBoolean()
-                ? $"布局与主题配置已备份至：{file.Path}"
-                : "配置导出失败。";
-        }
-        catch (Exception ex)
-        {
-            ViewModel.SettingsStatusMessage = $"配置导出失败：{ex.Message}";
-        }
-    }
-
-    private async void OnImportConfigClick(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            var picker = new FileOpenPicker();
-            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-            picker.FileTypeFilter.Add(".json");
-            var file = await picker.PickSingleFileAsync();
-            if (file is null) return;
-
-            string req = JsonSerializer.Serialize(new { method = "config.importFile", sourcePath = file.Path });
-            using var doc = await SendCoreIpcAsync(req);
-            if (doc is null) return;
-            ViewModel.SettingsStatusMessage = doc.RootElement.GetProperty("ok").GetBoolean()
-                ? "已成功恢复备份配置（导入前已自动保存当前配置副本）。"
-                : "配置导入失败。";
-        }
-        catch (Exception ex)
-        {
-            ViewModel.SettingsStatusMessage = $"配置导入失败：{ex.Message}";
+            ViewModel.SettingsStatusMessage = $"应用主题设置失败：{ex.Message}";
         }
     }
 }

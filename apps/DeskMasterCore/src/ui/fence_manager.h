@@ -49,11 +49,14 @@ public:
     void RenderGroup(const std::string& groupId);
     void OnIconReady(const std::string& itemId);
 
+    bool ResizeGroup(const std::string& id, float width, float height);
+    void SetToolsPaused(bool paused);
     void SetAllFencesVisible(bool visible);
     void ToggleAllFencesVisible();
     void SetActiveTheme(const theme::ThemeConfig& theme);
     void SetCurrentWallpaperPath(const std::filesystem::path& wallpaperPath);
-    void ApplyProfileVisibility(bool hideAll, const std::unordered_set<std::string>& hiddenGroupIds);
+    void ApplyScene(const theme::SceneProfile& profile, const theme::ThemeConfig& theme,
+                    const std::filesystem::path& wallpaperPath);
     void AlignGroupsToWallpaperAreas(const std::vector<wallpaper::WallpaperAreaSpec>& areas);
     void RelayoutForMonitors(const std::vector<wallpaper::MonitorDescriptor>& liveMonitors);
     void ReleaseTransientCachesForLowPower();
@@ -81,6 +84,7 @@ private:
     std::vector<RECT> m_wallpaperSnapAreasPx;
 
     std::unordered_map<std::string, std::unique_ptr<FenceWindowEntry>> m_windows;
+    bool m_toolsPaused = false;
     bool m_allVisible = true;
     bool m_highContrastActive = false;
     size_t m_migratedGroupCount = 0;
@@ -96,11 +100,12 @@ private:
     RECT ComputeWorkAreaRect() const;
     RECT ComputePixelRectForGroup(const model::DesktopGroup& group) const;
     void ApplyEdgeAndSiblingSnapping(const std::string& movingGroupId, RECT& rect) const;
+    void ConstrainRect(const model::DesktopGroup& group, RECT& rect, float dpi) const;
     void CommitPixelRectToModel(const std::string& groupId, const RECT& rect);
     void ShowItemContextMenu(FenceWindowEntry& entry, const model::DesktopItem& item, POINT screenPt);
     void ShowFenceContextMenu(FenceWindowEntry& entry, POINT screenPt);
     void BeginInlineRename(FenceWindowEntry& entry, const model::DesktopItem& item);
-    void BeginGroupRename(FenceWindowEntry& entry);
+    void BeginGroupRename(FenceWindowEntry& entry, bool editNote = false);
     void FinishInlineRename(FenceWindowEntry& entry, bool commit);
 };
 

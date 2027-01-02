@@ -4,6 +4,7 @@ add_library(DeskMasterEngineStatic STATIC
     src/config_store.cpp
     src/ipc_protocol.cpp
     src/desktop_model.cpp
+    src/desktop_model_persistence.cpp
     src/shell_enumerator.cpp
     src/directory_watcher.cpp
     src/database.cpp

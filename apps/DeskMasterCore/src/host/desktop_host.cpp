@@ -1,5 +1,8 @@
 #include "desktop_host.h"
 
+#include <oleacc.h>
+#include <windowsx.h>
+#include <wil/com.h>
 #include <wil/resource.h>
 
 #include <sstream>
@@ -225,6 +228,7 @@ bool RestoreNativeDesktopIconsNow() noexcept {
 }
 
 DesktopHostManager::~DesktopHostManager() {
+    EnableBlankClicks(nullptr, false);
     RestoreNativeIconsAndDismissGuard();
     Unmount();
 }
@@ -361,6 +365,60 @@ void DesktopHostManager::RestoreNativeIconsAndDismissGuard() noexcept {
 void DesktopHostManager::SetHostVisible(bool visible) noexcept {
     if (m_strategy) {
         m_strategy->SetHostVisible(visible);
+    }
+}
+
+bool DesktopHostManager::EnableBlankClicks(HWND controlWindow, bool enable) noexcept {
+    m_clicks.Reset();
+    if (m_mouseRegistered == enable) {
+        return true;
+    }
+    // Observe button transitions without swallowing Explorer's native input.
+    RAWINPUTDEVICE mouse{0x01, 0x02, static_cast<DWORD>(enable ? RIDEV_INPUTSINK : RIDEV_REMOVE), enable ? controlWindow : nullptr};
+    if (!RegisterRawInputDevices(&mouse, 1, sizeof(mouse))) {
+        return false;
+    }
+    m_mouseRegistered = enable;
+    return true;
+}
+
+void DesktopHostManager::OnRawMouseInput(HRAWINPUT input) {
+    RAWINPUT raw{};
+    UINT size = sizeof(raw);
+    if (!m_mouseRegistered || !IsHostVisible() ||
+        GetRawInputData(input, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == UINT(-1) ||
+        raw.header.dwType != RIM_TYPEMOUSE) {
+        return;
+    }
+    const auto buttons = raw.data.mouse.usButtonFlags;
+    if (!buttons) {
+        return;
+    }
+    const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    const auto down = swapped ? RI_MOUSE_RIGHT_BUTTON_DOWN : RI_MOUSE_LEFT_BUTTON_DOWN;
+    const auto up = swapped ? RI_MOUSE_RIGHT_BUTTON_UP : RI_MOUSE_LEFT_BUTTON_UP;
+    if (buttons != down && buttons != up) {
+        m_clicks.Reset();
+        return;
+    }
+    const DWORD pos = GetMessagePos();
+    const POINT pt{GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
+    const DWORD time = static_cast<DWORD>(GetMessageTime());
+    const HWND hit = WindowFromPoint(pt);
+    bool blank = hit && (hit == m_tree.shellDefView || hit == m_tree.defViewParent || hit == m_tree.progman);
+    if (hit && hit == m_tree.nativeListView) {
+        // In coexistence mode a ListView item must remain a normal file double-click.
+        wil::com_ptr<IAccessible> object;
+        VARIANT child{};
+        VARIANT role{};
+        blank = SUCCEEDED(AccessibleObjectFromPoint(pt, &object, &child)) && object &&
+            child.vt == VT_I4 && child.lVal == CHILDID_SELF &&
+            SUCCEEDED(object->get_accRole(child, &role)) && role.vt == VT_I4 && role.lVal == ROLE_SYSTEM_LIST;
+        VariantClear(&role);
+        VariantClear(&child);
+    }
+    if (m_clicks.OnButton(buttons == down, blank, pt, time) && m_callbacks.onBlankDoubleClick) {
+        m_callbacks.onBlankDoubleClick();
     }
 }
 

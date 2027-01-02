@@ -61,3 +61,33 @@ TEST(IpcProtocolTest, SecureNamedPipeRoundTrip) {
 
     server.Stop();
 }
+
+TEST(IpcProtocolTest, HandlerErrorsAreValidJsonAndDoNotTerminateServer) {
+    using namespace deskmaster::ipc;
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto pipe = BuildDefaultPipeName(L"errors_" + std::to_wstring(ts));
+    IpcPipeServer server(pipe, [](const auto& req, const ClientContext&) -> std::string {
+        if (req == "large") {
+            return std::string(kMaxPayloadBytes + 1, 'a');
+        }
+        if (req == "fail") {
+            throw std::runtime_error("invalid \"file\"\nC:\\temp");
+        }
+        return R"({"ok":true})";
+    });
+    ASSERT_TRUE(server.Start());
+    IpcPipeClient client(pipe);
+    auto request = [&](const std::string& body) {
+        for (int i = 0; i < 50; ++i) {
+            if (const auto result = client.SendRequest(body, 44)) {
+                return nlohmann::json::parse(*result);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return nlohmann::json{};
+    };
+    EXPECT_EQ(request("fail")["error"], "invalid \"file\"\nC:\\temp");
+    EXPECT_EQ(request("large")["error"], "response_too_large");
+    EXPECT_EQ(request("ok")["ok"], true);
+    server.Stop();
+}

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "desktop_click.h"
+
 #include <windows.h>
 
 #include <cstdint>
@@ -90,6 +92,9 @@ public:
 
     void SetHostVisible(bool visible) noexcept;
     void UpdateDesktopBounds() noexcept;
+    bool EnableBlankClicks(HWND controlWindow, bool enable) noexcept;
+    void OnRawMouseInput(HRAWINPUT input);
+    [[nodiscard]] bool BlankClicksEnabled() const noexcept { return m_mouseRegistered; }
     [[nodiscard]] bool IsHostVisible() const noexcept;
     [[nodiscard]] HostStrategyKind ActiveStrategyKind() const noexcept;
     [[nodiscard]] HWND GetHostHwnd() const noexcept;
@@ -103,6 +108,8 @@ private:
     DesktopWindowTree m_tree{};
     HostValidationResult m_lastValidation{};
     DesktopHostCallbacks m_callbacks{};
+    DesktopClickTracker m_clicks;
+    bool m_mouseRegistered = false;
     std::unique_ptr<IDesktopHostStrategy> m_strategy;
 
     bool m_nativeIconsHidden = false;

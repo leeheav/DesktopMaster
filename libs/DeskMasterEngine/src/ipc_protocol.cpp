@@ -4,6 +4,8 @@
 #include <sddl.h>
 #include <wil/resource.h>
 
+#include <nlohmann/json.hpp>
+
 #include <atomic>
 #include <cstring>
 #include <iomanip>
@@ -37,6 +39,14 @@ std::wstring QueryProcessImagePath(DWORD pid) {
     return {};
 }
 
+// CancelIoEx only requests cancellation. Keep the OVERLAPPED and its buffer alive
+// until Windows reports completion, including when the operation won the race.
+void CancelAndDrain(HANDLE pipe, OVERLAPPED& ov) {
+    CancelIoEx(pipe, &ov);
+    DWORD ignored = 0;
+    GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+}
+
 bool ReadExactOverlapped(HANDLE pipe, uint8_t* dst, size_t count, HANDLE stopEvent) {
     size_t totalRead = 0;
     wil::unique_event ioEvent;
@@ -55,8 +65,8 @@ bool ReadExactOverlapped(HANDLE pipe, uint8_t* dst, size_t count, HANDLE stopEve
             if (err == ERROR_IO_PENDING) {
                 HANDLE waits[2] = {stopEvent, ioEvent.get()};
                 const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (waitRes == WAIT_OBJECT_0) {
-                    CancelIoEx(pipe, &ov);
+                if (waitRes != WAIT_OBJECT_0 + 1) {
+                    CancelAndDrain(pipe, ov);
                     return false;
                 }
                 if (!GetOverlappedResult(pipe, &ov, &bytesRead, FALSE)) {
@@ -92,8 +102,8 @@ bool WriteExactOverlapped(HANDLE pipe, const uint8_t* src, size_t count, HANDLE 
             if (err == ERROR_IO_PENDING) {
                 HANDLE waits[2] = {stopEvent, ioEvent.get()};
                 const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (waitRes == WAIT_OBJECT_0) {
-                    CancelIoEx(pipe, &ov);
+                if (waitRes != WAIT_OBJECT_0 + 1) {
+                    CancelAndDrain(pipe, ov);
                     return false;
                 }
                 if (!GetOverlappedResult(pipe, &ov, &bytesWritten, FALSE)) {
@@ -102,6 +112,9 @@ bool WriteExactOverlapped(HANDLE pipe, const uint8_t* src, size_t count, HANDLE 
             } else {
                 return false;
             }
+        }
+        if (bytesWritten == 0) {
+            return false;
         }
         totalWritten += bytesWritten;
     }
@@ -127,6 +140,9 @@ bool WriteExactSync(HANDLE pipe, const uint8_t* src, size_t count) {
         DWORD bytesWritten = 0;
         const DWORD remaining = static_cast<DWORD>(count - totalWritten);
         if (!WriteFile(pipe, src + totalWritten, remaining, &bytesWritten, nullptr)) {
+            return false;
+        }
+        if (bytesWritten == 0) {
             return false;
         }
         totalWritten += bytesWritten;
@@ -276,7 +292,8 @@ struct IpcPipeServer::Impl {
             }
 
             FrameHeader hdr{};
-            if (!DecodeHeader(headerBuf, sizeof(headerBuf), hdr)) {
+            if (!DecodeHeader(headerBuf, sizeof(headerBuf), hdr) ||
+                hdr.msgType != static_cast<uint8_t>(MsgType::Request)) {
                 break;
             }
 
@@ -295,11 +312,15 @@ struct IpcPipeServer::Impl {
             try {
                 responseJson = handler ? handler(payload, ctx) : R"({"ok":false,"error":"no_handler"})";
             } catch (const std::exception& ex) {
-                responseJson = std::string(R"({"ok":false,"error":")") + ex.what() + R"("})";
+                responseJson = nlohmann::json{{"ok", false}, {"error", ex.what()}}
+                    .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             } catch (...) {
                 responseJson = R"({"ok":false,"error":"internal_error"})";
             }
 
+            if (responseJson.size() > kMaxPayloadBytes) {
+                responseJson = R"({"ok":false,"error":"response_too_large"})";
+            }
             const auto encoded = EncodeFrame(FrameMessage{
                 .type = MsgType::Response,
                 .requestId = hdr.requestId,
@@ -308,7 +329,6 @@ struct IpcPipeServer::Impl {
             if (!WriteExactOverlapped(hPipe, encoded.data(), encoded.size(), stopEvent.get())) {
                 break;
             }
-            FlushFileBuffers(hPipe);
         }
     }
 
@@ -338,8 +358,8 @@ struct IpcPipeServer::Impl {
                     // Pure kernel block: 0.00% CPU while idle
                     HANDLE waits[2] = {stopEvent.get(), connectEvent.get()};
                     const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                    if (waitRes == WAIT_OBJECT_0) {
-                        CancelIoEx(hPipe.get(), &ov);
+                    if (waitRes != WAIT_OBJECT_0 + 1) {
+                        CancelAndDrain(hPipe.get(), ov);
                         break;
                     }
                     DWORD dummy = 0;
@@ -351,7 +371,7 @@ struct IpcPipeServer::Impl {
 
             if (connected && running.load()) {
                 ServeConnection(hPipe.get());
-                DisconnectNamedPipe(hPipe.get());
+                // Closing the instance releases the connection without blocking on a client flush.
             }
         }
     }
@@ -437,7 +457,8 @@ std::optional<std::string> IpcPipeClient::SendRequest(
     }
 
     FrameHeader hdr{};
-    if (!DecodeHeader(headerBuf, sizeof(headerBuf), hdr)) {
+    if (!DecodeHeader(headerBuf, sizeof(headerBuf), hdr) ||
+        hdr.msgType != static_cast<uint8_t>(MsgType::Response) || hdr.requestId != requestId) {
         return std::nullopt;
     }
 

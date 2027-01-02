@@ -13,6 +13,7 @@ internal sealed class IpcPipeClient
     private const ushort FrameMagic = 0x444D;  // "DM"
     private const byte ProtocolVersion = 1;
     private const byte MsgTypeRequest = 1;
+    private const byte MsgTypeResponse = 2;
     private const uint MaxPayloadBytes = 4 * 1024 * 1024;
     private const int HeaderSize = 12;
 
@@ -66,7 +67,9 @@ internal sealed class IpcPipeClient
         ushort magic = BinaryPrimitives.ReadUInt16LittleEndian(respHeader.AsSpan(0, 2));
         byte version = respHeader[2];
         uint respLen = BinaryPrimitives.ReadUInt32LittleEndian(respHeader.AsSpan(8, 4));
-        if (magic != FrameMagic || version != ProtocolVersion || respLen > MaxPayloadBytes)
+        uint responseId = BinaryPrimitives.ReadUInt32LittleEndian(respHeader.AsSpan(4, 4));
+        if (magic != FrameMagic || version != ProtocolVersion || respLen > MaxPayloadBytes ||
+            respHeader[3] != MsgTypeResponse || responseId != requestId)
         {
             throw new InvalidDataException($"Invalid IPC response frame header (magic=0x{magic:X}, ver={version}, len={respLen}).");
         }

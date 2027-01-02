@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <limits>
 #include <filesystem>
 
 namespace deskmaster::model {
@@ -17,8 +18,11 @@ std::wstring ToLowerCopy(const std::wstring& s) {
 bool IsSubPathOf(const std::filesystem::path& child, const std::filesystem::path& root) {
     std::error_code ec;
     const auto normChild = std::filesystem::weakly_canonical(child, ec);
+    if (ec || normChild.empty()) {
+        return false;
+    }
     const auto normRoot = std::filesystem::weakly_canonical(root, ec);
-    if (ec) {
+    if (ec || normRoot.empty()) {
         return false;
     }
     const std::wstring cStr = ToLowerCopy(normChild.wstring());
@@ -78,8 +82,66 @@ void DesktopWorkspaceModel::EnsureDefaultGroups() {
     });
 }
 
+RelativeRect DesktopWorkspaceModel::SuggestPlacement(float width, float height) const {
+    RelativeRect best{0.02f, 0.04f, width, height};
+    float cost = std::numeric_limits<float>::max();
+    for (int row = 2; row <= 49; ++row) {
+        const float y = row * 0.02f;
+        if (y + height > 0.99f) break;
+        for (int col = 1; col <= 49; ++col) {
+            const float x = col * 0.02f;
+            if (x + width > 0.99f) break;
+            float overlap = 0;
+            for (const auto& g : m_groups) {
+                const auto& other = g.rect;
+                const float w = std::min(x + width, other.x + other.w + 0.012f) - std::max(x, other.x - 0.012f);
+                const float h = std::min(y + height, other.y + other.h + 0.02f) - std::max(y, other.y - 0.02f);
+                if (w > 0 && h > 0) overlap += w * h;
+            }
+            if (overlap < cost) {
+                cost = overlap;
+                best = {x, y, width, height};
+                if (cost == 0) return best;
+            }
+        }
+    }
+    return best;
+}
+
+std::string DesktopWorkspaceModel::CreateTool(
+    const std::string& toolId, const std::wstring& title, const RelativeRect& rect) {
+    if (toolId.empty() || title.empty()) return {};
+    std::string id;
+    do {
+        id = "tool-" + std::to_string(m_nextGroupSeq++);
+    } while (FindGroup(id));
+    m_groups.push_back(DesktopGroup{.id = id, .type = GroupType::Tool, .title = title,
+        .rect = rect, .zOrder = static_cast<int32_t>(m_groups.size() + 1), .toolId = toolId});
+    return id;
+}
+
+bool DesktopWorkspaceModel::AssignItems(const std::vector<std::string>& itemIds, const std::string& targetGroupId) {
+    const auto* target = FindGroup(targetGroupId);
+    if (itemIds.empty() || (!targetGroupId.empty() && (!target || target->type != GroupType::VirtualFence))) {
+        return false;
+    }
+    for (const auto& id : itemIds) {
+        const auto* item = FindItem(id);
+        if (!item || item->source == ItemSourceType::FolderPortal) return false;
+    }
+    for (const auto& id : itemIds) {
+        auto& item = m_items.at(id);
+        item.manualGroupId = targetGroupId;
+        if (target) item.assignedGroupId = targetGroupId;
+    }
+    return true;
+}
+
 std::string DesktopWorkspaceModel::CreateVirtualFence(const std::wstring& title, const RelativeRect& rect) {
-    const std::string id = "grp-custom-" + std::to_string(m_nextGroupSeq++);
+    std::string id;
+    do {
+        id = "grp-custom-" + std::to_string(m_nextGroupSeq++);
+    } while (FindGroup(id));
     m_groups.push_back(DesktopGroup{
         .id = id,
         .type = GroupType::VirtualFence,
@@ -94,7 +156,10 @@ std::string DesktopWorkspaceModel::CreateFolderPortal(
     const std::wstring& title,
     const std::wstring& directory,
     const RelativeRect& rect) {
-    const std::string id = "portal-" + std::to_string(m_nextGroupSeq++);
+    std::string id;
+    do {
+        id = "portal-" + std::to_string(m_nextGroupSeq++);
+    } while (FindGroup(id));
     std::wstring displayTitle = title;
     if (displayTitle.empty()) {
         const std::filesystem::path p(directory);
@@ -123,6 +188,10 @@ bool DesktopWorkspaceModel::DeleteGroup(const std::string& groupId) {
         return false;
     }
 
+    if (it->type == GroupType::Tool) {
+        m_groups.erase(it);
+        return true;
+    }
     const bool isPortal = (it->type == GroupType::FolderPortal);
     m_groups.erase(it);
 
@@ -262,9 +331,18 @@ std::string DesktopWorkspaceModel::PickDefaultVirtualGroupId(const DesktopItem& 
     return {};
 }
 
-void DesktopWorkspaceModel::ReconcileDesktopItems(std::vector<DesktopItem> freshItems) {
+bool DesktopWorkspaceModel::ReconcileDesktopItems(std::vector<DesktopItem> freshItems) {
     std::unordered_map<std::string, DesktopItem> nextDesktopMap;
-    int32_t nextOrder = static_cast<int32_t>(m_items.size()) + 1;
+    bool renamed = false;
+    int64_t nextOrder = 1;
+    for (const auto& [_, item] : m_items) {
+        if (item.source != ItemSourceType::FolderPortal) {
+            nextOrder = std::max(nextOrder, static_cast<int64_t>(item.customOrder) + 1);
+        }
+    }
+    for (const auto& [_, meta] : m_pendingItemMeta) {
+        nextOrder = std::max(nextOrder, static_cast<int64_t>(meta.customOrder) + 1);
+    }
 
     for (auto& item : freshItems) {
         const DesktopItem* previous = nullptr;
@@ -279,6 +357,7 @@ void DesktopWorkspaceModel::ReconcileDesktopItems(std::vector<DesktopItem> fresh
                 auto oldIt = m_items.find(byFid->second);
                 if (oldIt != m_items.end()) {
                     previous = &oldIt->second;
+                    renamed = true;
                 }
             }
         }
@@ -293,9 +372,11 @@ void DesktopWorkspaceModel::ReconcileDesktopItems(std::vector<DesktopItem> fresh
             item.customOrder = previous->customOrder;
             item.freePosX = previous->freePosX;
             item.freePosY = previous->freePosY;
+        } else if (auto meta = m_pendingItemMeta.find(item.itemId); meta != m_pendingItemMeta.end()) {
+            ApplyPersistedMetadata(item, meta->second);
         } else {
             item.assignedGroupId = PickDefaultVirtualGroupId(item);
-            item.customOrder = nextOrder++;
+            item.customOrder = static_cast<int32_t>(std::min<int64_t>(nextOrder++, INT32_MAX));
         }
         item.isMissing = false;
         nextDesktopMap[item.itemId] = std::move(item);
@@ -312,7 +393,10 @@ void DesktopWorkspaceModel::ReconcileDesktopItems(std::vector<DesktopItem> fresh
     for (auto& [k, v] : nextDesktopMap) {
         m_items[k] = std::move(v);
     }
+    // Restored metadata is only meaningful for the first enumeration after a restore.
+    m_pendingItemMeta.clear();
     RebuildFileIdIndex();
+    return renamed;
 }
 
 void DesktopWorkspaceModel::ReconcilePortalItems(const std::string& groupId, std::vector<DesktopItem> freshItems) {
@@ -328,6 +412,8 @@ void DesktopWorkspaceModel::ReconcilePortalItems(const std::string& groupId, std
     }
     int32_t order = 1;
     for (auto& item : freshItems) {
+        // The same file can also be on the desktop or in another portal.
+        item.itemId = "portal:" + groupId + ":" + item.itemId;
         item.source = ItemSourceType::FolderPortal;
         item.portalGroupId = groupId;
         item.assignedGroupId = groupId;
@@ -380,8 +466,8 @@ bool DesktopWorkspaceModel::EnsureVirtualGroupWithId(const std::string& groupId,
     if (groupId.empty()) {
         return false;
     }
-    if (FindGroup(groupId) != nullptr) {
-        return true;
+    if (const auto* existing = FindGroup(groupId)) {
+        return existing->type == GroupType::VirtualFence;
     }
     const size_t idx = m_groups.size();
     const float col = static_cast<float>(idx % 3) * 0.28f + 0.02f;
@@ -500,7 +586,8 @@ std::vector<const DesktopItem*> DesktopWorkspaceModel::GetOrderedItemsForGroup(c
 void DesktopWorkspaceModel::RebuildFileIdIndex() {
     m_fileIdIndex.clear();
     for (const auto& [id, item] : m_items) {
-        if (item.volumeSerial != 0 && (item.fileIdHigh != 0 || item.fileIdLow != 0)) {
+        if (item.source != ItemSourceType::FolderPortal && item.volumeSerial != 0 &&
+            (item.fileIdHigh != 0 || item.fileIdLow != 0)) {
             m_fileIdIndex[FileIdKey{item.volumeSerial, item.fileIdHigh, item.fileIdLow}] = id;
         }
     }

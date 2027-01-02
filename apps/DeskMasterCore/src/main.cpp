@@ -23,7 +23,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cwchar>
+#include <future>
+#include <optional>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -40,20 +43,12 @@ constexpr wchar_t kMutexName[] = L"Local\\DeskMaster_Core_SingleInstance_v1";
 constexpr wchar_t kControlWndClass[] = L"DeskMasterCoreControlWindow_v1";
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kWmTrayCallback = WM_APP + 100;
-constexpr UINT kWmIpcAction = WM_APP + 101;
 constexpr UINT kWmIconReady = WM_APP + 102;
 constexpr UINT kWmDirChanged = WM_APP + 103;
 constexpr UINT kWmShellNotify = WM_APP + 104;
+constexpr UINT kWmIpcExecute = WM_APP + 106;
 
-constexpr WPARAM kActionToggleHost = 1;
-constexpr WPARAM kActionRestoreSystem = 2;
-constexpr WPARAM kActionShutdown = 3;
-constexpr WPARAM kActionReloadConfig = 4;
-constexpr WPARAM kActionSyncFences = 5;
-constexpr WPARAM kActionToggleAllFences = 6;
-constexpr WPARAM kActionRescanDesktop = 7;
-constexpr WPARAM kActionApplyActiveProfileUi = 8;
-
+constexpr UINT_PTR kTimerSaveWorkspace = 7202;
 constexpr UINT kCmdTrayOpenHome = 40000;
 constexpr UINT kCmdTrayToggleFences = 40001;
 constexpr UINT kCmdTrayVirtualOrganize = 40002;
@@ -64,6 +59,8 @@ constexpr UINT kCmdTrayOpenHistory = 40006;
 constexpr UINT kCmdTrayOpenSettings = 40007;
 constexpr UINT kCmdTrayRestoreDesktop = 40008;
 constexpr UINT kCmdTrayExit = 40009;
+constexpr UINT kCmdTrayOpenArchive = 40010;
+constexpr UINT kCmdTrayOpenBackup = 40011;
 constexpr UINT kCmdTrayProfileBase = 40100;  // up to +19
 
 constexpr int kHotKeyProfileBase = 7100;
@@ -139,7 +136,7 @@ std::wstring PickFolderDialog(HWND owner) {
     DWORD opts = 0;
     (void)dlg->GetOptions(&opts);
     (void)dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    (void)dlg->SetTitle(L"选择要映射为桌面文件夹门户的目录");
+    (void)dlg->SetTitle(L"选择文件夹卡片要显示的文件夹");
     if (FAILED(dlg->Show(owner))) {
         return {};
     }
@@ -158,6 +155,10 @@ struct CoreAppState {
     HINSTANCE hInstance = nullptr;
     HWND controlHwnd = nullptr;
     UINT wmTaskbarCreated = 0;
+    UINT wmSettings = RegisterWindowMessageW(L"DeskMaster.Settings.Activate.v1");
+    wil::unique_handle settingsProcess;
+    HWND settingsWindow = nullptr;
+    std::optional<WPARAM> pendingSettingsPage;
     ULONG shellNotifyRegId = 0;
     HWINEVENTHOOK foregroundHook = nullptr;
     bool wtsRegistered = false;
@@ -182,8 +183,50 @@ struct CoreAppState {
     std::unique_ptr<deskmaster::shell::DirectoryWatcher> dirWatcher;
     std::unique_ptr<deskmaster::ipc::IpcPipeServer> ipcServer;
 
-    std::mutex modelMutex;
+    // NOTE: workspaceModel / themes / profiles are owned exclusively by the Win32 UI thread.
+    // IPC requests are marshalled onto the UI thread (kWmIpcExecute), so no model mutex is needed.
     std::mutex pendingMutex;
+    // The pipe serves one request at a time. Messages carry no client pointers.
+    std::optional<std::packaged_task<std::string()>> pendingIpc;
+    bool stopping = false;
+    bool ipcReady = false;
+
+    std::string DispatchIpc(const std::string& request) {
+        std::future<std::string> result;
+        {
+            std::lock_guard lock(pendingMutex);
+            if (stopping || pendingIpc) {
+                return R"({"ok":false,"error":"core_unavailable"})";
+            }
+            pendingIpc.emplace([this, request] { return HandleIpcRequest(request); });
+            result = pendingIpc->get_future();
+            if (!PostMessageW(controlHwnd, kWmIpcExecute, 0, 0)) {
+                pendingIpc.reset();
+                return R"({"ok":false,"error":"dispatch_failed"})";
+            }
+        }
+        // Exceptions are propagated to the pipe's JSON error handler.
+        return result.get();
+    }
+
+    void CancelPendingIpc() {
+        std::lock_guard lock(pendingMutex);
+        stopping = true;
+        pendingIpc.reset();  // A broken promise wakes the worker before we join it.
+    }
+
+    void ExecutePendingIpc() {
+        ipcReady = false;
+        std::optional<std::packaged_task<std::string()>> task;
+        {
+            std::lock_guard lock(pendingMutex);
+            task.swap(pendingIpc);
+        }
+        if (task) {
+            (*task)();
+        }
+    }
+
     std::vector<std::string> pendingReadyIcons;
     std::vector<std::string> pendingChangedWatchTags;
 
@@ -199,7 +242,126 @@ struct CoreAppState {
     std::string activeProfileId = "profile-work";
     std::unordered_map<std::string, deskmaster::wallpaper::OriginalWallpaperSnapshot> originalWallpapers;
     std::filesystem::path activeWallpaperPath;
-    std::vector<deskmaster::wallpaper::WallpaperAreaSpec> pendingAlignAreas;
+    bool configDirty = false;
+    std::unordered_map<std::string, std::wstring> watchedPortals;
+
+    // UI confirmation applies exactly the document previewed, even if the chosen
+    // file is replaced or the rollback slot gets overwritten during restoration.
+    uint64_t previewId = 0;
+    std::optional<deskmaster::config::ConfigDocument> pendingImport;
+
+    bool SaveIfDirty(bool force = false) {
+        KillTimer(controlHwnd, kTimerSaveWorkspace);
+        if ((!force && !configDirty) || syntheticLoadCount > 0) {
+            return true;
+        }
+        try {
+            auto doc = configState.config;
+            doc.workspaceJson = workspaceModel.ExportStateJson();
+            configStore->Save(doc);
+            configState.config = std::move(doc);
+            configDirty = false;
+            return true;
+        } catch (const std::exception&) {
+            OutputDebugStringW(L"DeskMaster: failed to save workspace.\n");
+            return false;
+        }
+    }
+
+    void ScheduleSave() {
+        if (syntheticLoadCount == 0) {
+            configDirty = true;
+            if (!SetTimer(controlHwnd, kTimerSaveWorkspace, 350, nullptr)) {
+                SaveIfDirty();
+            }
+        }
+    }
+
+    void ModelChanged() {
+        lastVirtualPlan = {};
+        std::erase_if(watchedPortals, [this](const auto& pair) {
+            if (workspaceModel.FindGroup(pair.first)) {
+                return false;
+            }
+            dirWatcher->RemoveWatch(pair.first);
+            return true;
+        });
+        ScheduleSave();
+    }
+
+    void SyncChangedGroups() {
+        ModelChanged();
+        fenceManager->SyncAndRenderAll();
+    }
+
+    void RememberScene() {
+        auto& scene = configState.config.sceneSettings[activeProfileId];
+        scene.themeId = activeTheme.id;
+        scene.staticBlurEnabled = activeTheme.staticBlurEnabled;
+        scene.staticBlurRadiusPx = activeTheme.staticBlurRadiusPx;
+        scene.groupCornerRadiusDip = activeTheme.groupCornerRadiusDip;
+        ScheduleSave();
+    }
+
+    void RestoreWorkspace() {
+        const auto& doc = configState.config;
+        workspaceModel = deskmaster::model::DesktopWorkspaceModel{};
+        if (syntheticLoadCount == 0 && !doc.workspaceJson.empty()) {
+            workspaceModel.ImportStateJson(doc.workspaceJson);
+        }
+        profiles = deskmaster::theme::CreateDefaultProfiles();
+        for (auto& profile : profiles) {
+            auto it = doc.sceneSettings.find(profile.id);
+            if (it == doc.sceneSettings.end()) {
+                continue;
+            }
+            const auto& scene = it->second;
+            if (FindThemeById(scene.themeId)) {
+                profile.themeId = scene.themeId;
+            }
+            if (!scene.wallpaperJson.empty()) {
+                deskmaster::wallpaper::WallpaperCanvasSpec spec;
+                if (deskmaster::wallpaper::ParseCanvasSpecFromJson(scene.wallpaperJson, spec)) {
+                    profile.wallpaperSpec = std::move(spec);
+                }
+            }
+        }
+        // Startup/import restores the scene without changing the OS wallpaper.
+        if (!SwitchSceneProfile(doc.activeProfileId, false)) {
+            SwitchSceneProfile("profile-work", false);
+        }
+    }
+
+    void LoadWorkspaceWindows() {
+        hostManager.EnableBlankClicks(controlHwnd,
+            syntheticLoadCount == 0 && configState.config.app.doubleClickDesktopToToggle);
+        fenceManager->AttachToHost(hostManager.GetHostHwnd());
+        StartDirectoryWatches();
+        RefreshDesktopItems();
+        for (const auto& group : workspaceModel.GetGroups()) {
+            if (group.type == deskmaster::model::GroupType::FolderPortal) {
+                RefreshPortalItems(group.id);
+            }
+        }
+    }
+
+    void ApplyConfig(deskmaster::config::ConfigLoadResult loaded) {
+        KillTimer(controlHwnd, kTimerSaveWorkspace);
+        configDirty = false;
+        if (dirWatcher) {
+            dirWatcher->Stop();
+        }
+        watchedPortals.clear();
+        lastVirtualPlan = {};
+        pendingImport.reset();
+        pendingPhysicalConfirmTokens.clear();
+        pendingUndoConfirmTokens.clear();
+        fenceManager->DetachAll();
+        configState = std::move(loaded);
+        CompileRules();
+        RestoreWorkspace();
+        LoadWorkspaceWindows();
+    }
 
     void InitializeThemesAndProfiles() {
         if (!themes.empty()) {
@@ -248,7 +410,7 @@ struct CoreAppState {
         return nullptr;
     }
 
-    bool SwitchSceneProfile(const std::string& profileId, bool postUiSync) {
+    bool SwitchSceneProfile(const std::string& profileId, bool userInitiated) {
         const deskmaster::theme::SceneProfile* target = nullptr;
         for (const auto& p : profiles) {
             if (p.id == profileId) {
@@ -264,7 +426,16 @@ struct CoreAppState {
         if (const auto* t = FindThemeById(target->themeId); t != nullptr) {
             activeTheme = *t;
         }
-        if (target->wallpaperSpec.has_value() && configStore) {
+        auto settings = configState.config.sceneSettings.find(activeProfileId);
+        if (settings != configState.config.sceneSettings.end() && settings->second.themeId == activeTheme.id) {
+            activeTheme.staticBlurEnabled = settings->second.staticBlurEnabled;
+            activeTheme.staticBlurRadiusPx = settings->second.staticBlurRadiusPx;
+            activeTheme.groupCornerRadiusDip = settings->second.groupCornerRadiusDip;
+        }
+        if (userInitiated) {
+            ScheduleSave();
+        }
+        if (userInitiated && target->wallpaperSpec.has_value() && configStore) {
             const auto comp = deskmaster::wallpaper::ComposeOrGetCachedWallpaper(
                 *target->wallpaperSpec, configStore->GetPaths().cacheDir, database.get());
             if (comp.ok) {
@@ -274,12 +445,8 @@ struct CoreAppState {
                 }
             }
         }
-        if (postUiSync && controlHwnd != nullptr) {
-            PostMessageW(controlHwnd, kWmIpcAction, kActionApplyActiveProfileUi, 0);
-        } else if (fenceManager) {
-            fenceManager->SetCurrentWallpaperPath(activeWallpaperPath);
-            fenceManager->SetActiveTheme(activeTheme);
-            fenceManager->ApplyProfileVisibility(target->hideAllFences, target->hiddenGroupIds);
+        if (fenceManager) {
+            fenceManager->ApplyScene(*target, activeTheme, activeWallpaperPath);
         }
         return true;
     }
@@ -295,10 +462,8 @@ struct CoreAppState {
             PopulateSyntheticLoad(syntheticLoadCount);
             return;
         }
-        auto items = deskmaster::shell::EnumerateDesktopSources();
-        {
-            std::lock_guard<std::mutex> lock(modelMutex);
-            workspaceModel.ReconcileDesktopItems(std::move(items));
+        if (workspaceModel.ReconcileDesktopItems(deskmaster::shell::EnumerateDesktopSources())) {
+            ModelChanged();
         }
         if (fenceManager) {
             fenceManager->SyncAndRenderAll();
@@ -308,29 +473,30 @@ struct CoreAppState {
     void RefreshPortalItems(const std::string& portalGroupId) {
         std::wstring curDir;
         {
-            std::lock_guard<std::mutex> lock(modelMutex);
             const auto* grp = workspaceModel.FindGroup(portalGroupId);
             if (grp == nullptr || grp->type != deskmaster::model::GroupType::FolderPortal) {
                 return;
             }
             curDir = grp->portalCurrentDirectory;
         }
-        auto items = deskmaster::shell::EnumerateDirectory(curDir, deskmaster::model::ItemSourceType::FolderPortal);
-        {
-            std::lock_guard<std::mutex> lock(modelMutex);
-            workspaceModel.ReconcilePortalItems(portalGroupId, std::move(items));
-        }
         if (dirWatcher) {
-            dirWatcher->RemoveWatch(portalGroupId);
-            (void)dirWatcher->AddWatch(portalGroupId, curDir);
+            auto it = watchedPortals.find(portalGroupId);
+            if (it != watchedPortals.end() && it->second != curDir) {
+                dirWatcher->RemoveWatch(portalGroupId);
+                watchedPortals.erase(it);
+            }
+            if (!watchedPortals.contains(portalGroupId) && dirWatcher->AddWatch(portalGroupId, curDir)) {
+                watchedPortals.emplace(portalGroupId, curDir);
+            }
         }
+        auto items = deskmaster::shell::EnumerateDirectory(curDir, deskmaster::model::ItemSourceType::FolderPortal);
+        workspaceModel.ReconcilePortalItems(portalGroupId, std::move(items));
         if (fenceManager) {
             fenceManager->RenderGroup(portalGroupId);
         }
     }
 
     void PopulateSyntheticLoad(uint32_t itemCount) {
-        std::lock_guard<std::mutex> lock(modelMutex);
         while (workspaceModel.GetGroups().size() < 10) {
             const size_t idx = workspaceModel.GetGroups().size();
             const float col = static_cast<float>(idx % 5) * 0.195f + 0.01f;
@@ -411,13 +577,43 @@ struct CoreAppState {
         }
     }
 
-    void LaunchOrFocusSettingsUi(const std::wstring& route = L"home") const {
+    bool OwnsSettingsWindow(HWND window) const {
+        DWORD owner = 0;
+        return window && settingsProcess && WaitForSingleObject(settingsProcess.get(), 0) == WAIT_TIMEOUT &&
+               GetWindowThreadProcessId(window, &owner) && owner == GetProcessId(settingsProcess.get());
+    }
+
+    void ActivateSettings(WPARAM page) const {
+        if (IsIconic(settingsWindow)) ShowWindowAsync(settingsWindow, SW_RESTORE);
+        SetForegroundWindow(settingsWindow);
+        PostMessageW(settingsWindow, wmSettings, page, 0);
+    }
+
+    void LaunchOrFocusSettingsUi(const std::wstring& route = L"home") {
+        if (wmSettings && settingsProcess && WaitForSingleObject(settingsProcess.get(), 0) == WAIT_TIMEOUT) {
+            // Order matches SettingsActivation.cs. Coalesce clicks while WinUI starts.
+            static constexpr std::wstring_view pages[] = {
+                L"home", L"organize", L"archive", L"history", L"themes", L"wallpaper", L"backup"};
+            WPARAM page = 0;
+            for (size_t i = 0; i < std::size(pages); ++i) {
+                if (pages[i] == route) page = i;
+            }
+            if (OwnsSettingsWindow(settingsWindow)) {
+                ActivateSettings(page);
+                return;
+            }
+            if (!settingsWindow) {
+                pendingSettingsPage = page;
+                return;
+            }
+        }
         const auto uiExe = LocateUiSubprocessExe(exeDir);
         if (uiExe.empty() || !ipcServer) {
             return;
         }
         std::wostringstream cmd;
-        cmd << L"\"" << uiExe.wstring() << L"\" --route=" << route << L" --pipe=" << ipcServer->GetPipeName();
+        cmd << L"\"" << uiExe.wstring() << L"\" --route=" << route << L" --pipe=" << ipcServer->GetPipeName()
+            << L" --notify-hwnd=" << reinterpret_cast<UINT_PTR>(controlHwnd);
         std::wstring cmdMutable = cmd.str();
 
         STARTUPINFOW si{};
@@ -435,7 +631,9 @@ struct CoreAppState {
                 &si,
                 &pi)) {
             CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+            settingsProcess.reset(pi.hProcess);
+            settingsWindow = nullptr;
+            pendingSettingsPage.reset();
         }
     }
 
@@ -461,7 +659,6 @@ struct CoreAppState {
         size_t groupCount = 0;
         size_t itemCount = 0;
         {
-            std::lock_guard<std::mutex> lock(modelMutex);
             groupCount = workspaceModel.GetGroups().size();
             itemCount = workspaceModel.TotalItemCount();
             for (const auto& g : workspaceModel.GetGroups()) {
@@ -478,6 +675,7 @@ struct CoreAppState {
             {"hostMode", deskmaster::host::ToString(hostManager.ActiveStrategyKind())},
             {"hostValid", val.valid},
             {"hostVisible", hostManager.IsHostVisible()},
+            {"desktopClickRegistered", hostManager.BlankClicksEnabled()},
             {"fencesVisible", fenceManager ? fenceManager->AreFencesVisible() : false},
             {"excludedFromAltTab", val.excludedFromAltTab},
             {"attachedToDesktopParent", val.attachedToDesktopParent},
@@ -488,7 +686,10 @@ struct CoreAppState {
             {"activeProfileId", activeProfileId},
             {"activeThemeId", activeTheme.id},
             {"staticBlurEnabled", activeTheme.staticBlurEnabled},
+            {"staticBlurRadiusPx", activeTheme.staticBlurRadiusPx},
+            {"groupCornerRadiusDip", activeTheme.groupCornerRadiusDip},
             {"configRevision", configState.config.configRevision},
+            {"configDirty", configDirty},
             {"configRecovered", configState.recoveredFromBackup},
             {"dbRecovered", dbOpenState.recoveredFromBackup},
             {"interruptedBatches", dbOpenState.interruptedBatchesDetected},
@@ -506,6 +707,149 @@ struct CoreAppState {
         return resp.dump();
     }
 
+    nlohmann::json PreviewImport(deskmaster::config::ConfigDocument doc) {
+        using Json = nlohmann::json;
+        const auto before = Json::parse(workspaceModel.ExportStateJson());
+        const auto after = Json::parse(doc.workspaceJson);
+        std::unordered_map<std::string, const Json*> existing;
+        for (const auto& group : before.at("groups")) {
+            existing.emplace(group.at("id").get<std::string>(), &group);
+        }
+        size_t added = 0, changed = 0, tools = 0, portals = 0;
+        for (const auto& group : after.at("groups")) {
+            auto it = existing.find(group.at("id").get<std::string>());
+            if (it == existing.end()) {
+                ++added;
+            } else {
+                if (*it->second != group) ++changed;
+                existing.erase(it);
+            }
+            if (group.at("type") == deskmaster::model::GroupType::Tool) ++tools;
+            if (group.at("type") == deskmaster::model::GroupType::FolderPortal) ++portals;
+        }
+        size_t reassigned = 0;
+        const auto& items = before.at("items");
+        for (const auto& [id, meta] : after.at("items").items()) {
+            auto old = items.find(id);
+            if (old != items.end() && (old->at("assignedGroupId") != meta.at("assignedGroupId") ||
+                                       old->at("manualGroupId") != meta.at("manualGroupId"))) {
+                ++reassigned;
+            }
+        }
+        const auto defaults = deskmaster::theme::CreateDefaultProfiles();
+        auto profile = std::find_if(defaults.begin(), defaults.end(),
+            [&](const auto& p) { return p.id == doc.activeProfileId; });
+        if (profile == defaults.end()) profile = defaults.begin();
+        auto scene = doc.sceneSettings.find(profile->id);
+        const auto& themeId = scene != doc.sceneSettings.end() && FindThemeById(scene->second.themeId)
+            ? scene->second.themeId : profile->themeId;
+        Json summary{
+            {"ok", true}, {"previewId", ++previewId}, {"updatedAtUtc", doc.updatedAtUtc},
+            {"currentCount", before.at("groups").size()}, {"reassigned", reassigned},
+            {"groupCount", after.at("groups").size()}, {"added", added},
+            {"removed", existing.size()}, {"changed", changed}, {"toolCount", tools},
+            {"portalCount", portals}, {"profile", profile->name}, {"hideAll", profile->hideAllFences},
+            {"currentThemeId", activeTheme.id}, {"themeId", themeId}
+        };
+        pendingImport = std::move(doc);
+        return summary;
+    }
+
+    nlohmann::json HandleBackup(const std::string& method, const nlohmann::json& req) {
+        using namespace deskmaster::config;
+        const auto error = [](const char* code) { return nlohmann::json{{"ok", false}, {"error", code}}; };
+        if (!configStore || syntheticLoadCount > 0) return error("save_unavailable");
+        if (method == "config.backupStatus") {
+            const auto describe = [&](Snapshot slot) -> nlohmann::json {
+                ConfigDocument doc;
+                if (!ConfigStore::TryReadFile(configStore->SnapshotPath(slot), doc) || doc.workspaceJson.empty()) {
+                    return nullptr;
+                }
+                return {{"updatedAtUtc", doc.updatedAtUtc},
+                        {"groupCount", nlohmann::json::parse(doc.workspaceJson).at("groups").size()}};
+            };
+            return {{"ok", true}, {"manual", describe(Snapshot::Manual)},
+                    {"previous", describe(Snapshot::BeforeRestore)}, {"groupCount", workspaceModel.GetGroups().size()},
+                    {"themeId", activeTheme.id}};
+        }
+        if (method == "config.save" || method == "config.exportFile") {
+            if (!SaveIfDirty(method == "config.save" || configState.config.workspaceJson.empty())) {
+                return error("save_failed");
+            }
+            try {
+                if (method == "config.save") {
+                    configStore->SaveSnapshot(Snapshot::Manual, configState.config);
+                } else {
+                    const auto target = Utf8ToWide(req.value("targetPath", std::string{}));
+                    auto current = configState.config;
+                    current.workspaceJson = workspaceModel.ExportStateJson();
+                    configStore->ExportBackup(target, current);
+                }
+            } catch (const std::invalid_argument&) {
+                return error("invalid_target_path");
+            } catch (const std::exception&) {
+                return error(method == "config.save" ? "save_failed" : "export_failed");
+            }
+            return {{"ok", true}, {"configRevision", configState.config.configRevision}};
+        }
+
+        ConfigLoadResult imported;
+        if (method == "config.importFile" && req.contains("previewId")) {
+            if (!pendingImport || req.at("previewId") != previewId) return error("preview_expired");
+            imported.config = std::move(*pendingImport);
+            pendingImport.reset();
+        } else {
+            const auto slot = req.value("slot", std::string{});
+            std::filesystem::path src;
+            if (slot == "manual") src = configStore->SnapshotPath(Snapshot::Manual);
+            else if (slot == "previous") src = configStore->SnapshotPath(Snapshot::BeforeRestore);
+            else if (slot.empty()) src = Utf8ToWide(req.value("sourcePath", std::string{}));
+            else return error("invalid_config");
+            std::error_code ec;
+            if (src.empty() || src.native().find(L'\0') != std::wstring::npos ||
+                !std::filesystem::is_regular_file(src, ec)) return error("source_not_found");
+            if (!ConfigStore::TryReadFile(src, imported.config) || imported.config.workspaceJson.empty()) {
+                return error("invalid_config");
+            }
+            if (method == "config.previewImport") return PreviewImport(std::move(imported.config));
+        }
+
+        // Desktop backups never grant new file-move permissions or change local startup settings.
+        auto& incoming = imported.config;
+        const auto& local = configState.config.app;
+        incoming.app.managedDirectories = local.managedDirectories;
+        incoming.app.autoStart = local.autoStart;
+        incoming.app.hostStrategy = local.hostStrategy;
+        incoming.app.hideNativeDesktopIcons = local.hideNativeDesktopIcons;
+        incoming.app.cacheLimits = local.cacheLimits;
+        incoming.app.firstRunCompleted = local.firstRunCompleted;
+        auto previous = configState;
+        previous.config.workspaceJson = workspaceModel.ExportStateJson();
+        incoming.configRevision = previous.config.configRevision;
+        try {
+            configStore->SaveSnapshot(Snapshot::BeforeRestore, previous.config);
+        } catch (const std::exception&) {
+            return error("backup_failed");
+        }
+        try {
+            configStore->Save(incoming);
+        } catch (const std::exception&) {
+            return error("save_failed");
+        }
+        try {
+            ApplyConfig(std::move(imported));
+        } catch (const std::exception&) {
+            try {
+                configStore->Save(previous.config);
+                ApplyConfig(std::move(previous));
+                return error("apply_failed");
+            } catch (const std::exception&) {
+                return error("rollback_failed");
+            }
+        }
+        return {{"ok", true}};
+    }
+
     std::string HandleIpcRequest(const std::string& requestJson) {
         const auto req = nlohmann::json::parse(requestJson);
         const std::string method = req.value("method", std::string{});
@@ -514,23 +858,25 @@ struct CoreAppState {
             return BuildRuntimeStateJson();
         }
         if (method == "desktop.toggleHost") {
-            PostMessageW(controlHwnd, kWmIpcAction, kActionToggleHost, 0);
+            hostManager.SetHostVisible(!hostManager.IsHostVisible());
             return R"({"ok":true})";
         }
         if (method == "desktop.toggleAllFences") {
-            PostMessageW(controlHwnd, kWmIpcAction, kActionToggleAllFences, 0);
+            fenceManager->ToggleAllFencesVisible();
             return R"({"ok":true})";
         }
         if (method == "group.list") {
             nlohmann::json arr = nlohmann::json::array();
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 for (const auto& g : workspaceModel.GetGroups()) {
                     const auto items = workspaceModel.GetOrderedItemsForGroup(g.id);
                     arr.push_back({
                         {"id", g.id},
                         {"title", WideToUtf8(g.title)},
-                        {"type", g.type == deskmaster::model::GroupType::FolderPortal ? "portal" : "virtual"},
+                        {"type", g.type == deskmaster::model::GroupType::FolderPortal ? "portal" :
+                                 g.type == deskmaster::model::GroupType::Tool ? "tool" : "virtual"},
+                        {"toolId", g.toolId},
+                        {"width", g.rect.w}, {"height", g.rect.h},
                         {"itemCount", items.size()},
                         {"rolledUp", g.rolledUp},
                         {"locked", g.locked},
@@ -540,6 +886,58 @@ struct CoreAppState {
                 }
             }
             return nlohmann::json{{"ok", true}, {"groups", std::move(arr)}}.dump();
+        }
+        if (method == "tool.list") {
+            auto choices = nlohmann::json::array();
+            for (const auto& tool : deskmaster::tools::Catalog()) {
+                choices.push_back({{"id", tool.id}, {"name", WideToUtf8(tool.name)},
+                                   {"description", WideToUtf8(tool.description)}});
+            }
+            return nlohmann::json{{"ok", true}, {"tools", std::move(choices)}}.dump();
+        }
+        if (method == "tool.create") {
+            const auto* def = deskmaster::tools::Find(req.value("toolId", std::string{}));
+            if (!def) return R"({"ok":false,"error":"unknown_tool"})";
+            const auto id = workspaceModel.CreateTool(def->id, def->name,
+                workspaceModel.SuggestPlacement(def->width, def->height));
+            SyncChangedGroups();
+            return nlohmann::json{{"ok", true}, {"groupId", id}}.dump();
+        }
+        if (method == "group.resize") {
+            const auto id = req.value("groupId", std::string{});
+            const bool ok = fenceManager->ResizeGroup(id, req.value("width", 0.0f), req.value("height", 0.0f));
+            return nlohmann::json{{"ok", ok}}.dump();
+        }
+        if (method == "desktop.items") {
+            auto items = nlohmann::json::array();
+            for (const auto* item : workspaceModel.GetAllNonPortalItems()) {
+                const auto* group = workspaceModel.FindGroup(item->assignedGroupId);
+                items.push_back({{"id", item->itemId}, {"name", WideToUtf8(item->displayName)},
+                                 {"group", group ? WideToUtf8(group->title) : "未归类"},
+                                 {"manual", !item->manualGroupId.empty()}});
+            }
+            return nlohmann::json{{"ok", true}, {"items", std::move(items)}}.dump();
+        }
+        if (method == "group.assign") {
+            auto target = req.value("groupId", std::string{});
+            const auto title = Utf8ToWide(req.value("newTitle", std::string{}));
+            const auto ids = req.at("itemIds").get<std::vector<std::string>>();
+            const bool release = req.value("release", false);
+            if (ids.empty() || (static_cast<int>(release) + !target.empty() + !title.empty()) != 1) {
+                return R"({"ok":false,"error":"invalid_selection"})";
+            }
+            if (!title.empty()) {
+                if (title.size() > 128 || title.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
+                    return R"({"ok":false,"error":"invalid_title"})";
+                }
+                target = workspaceModel.CreateVirtualFence(title, workspaceModel.SuggestPlacement(0.24f, 0.36f));
+            }
+            if (!workspaceModel.AssignItems(ids, target)) {
+                if (!title.empty()) workspaceModel.DeleteGroup(target);
+                return R"({"ok":false,"error":"invalid_item_or_group"})";
+            }
+            SyncChangedGroups();
+            return nlohmann::json{{"ok", true}, {"groupId", target}, {"count", ids.size()}}.dump();
         }
         if (method == "group.rename") {
             const std::string id = req.value("groupId", std::string{});
@@ -551,50 +949,34 @@ struct CoreAppState {
                 return R"({"ok":false,"error":"empty_title"})";
             }
             newTitle = newTitle.substr(s, e - s + 1);
-            bool ok = false;
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                ok = workspaceModel.RenameGroup(id, newTitle);
-            }
+            const bool ok = workspaceModel.RenameGroup(id, newTitle);
             if (ok) {
-                PostMessageW(controlHwnd, kWmIpcAction, kActionSyncFences, 0);
+                SyncChangedGroups();
             }
             return nlohmann::json{{"ok", ok}, {"groupId", id}, {"title", WideToUtf8(newTitle)}}.dump();
         }
         if (method == "group.createVirtual") {
-            const std::wstring title = Utf8ToWide(req.value("title", std::string{"新建桌面卡片"}));
-            std::string id;
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                id = workspaceModel.CreateVirtualFence(title, {0.35f, 0.30f, 0.24f, 0.36f});
-            }
-            PostMessageW(controlHwnd, kWmIpcAction, kActionSyncFences, 0);
+            const std::wstring title = Utf8ToWide(req.value("title", std::string{"新建分组卡片"}));
+            const auto id = workspaceModel.CreateVirtualFence(title, workspaceModel.SuggestPlacement(0.24f, 0.36f));
+            SyncChangedGroups();
             return nlohmann::json{{"ok", true}, {"groupId", id}}.dump();
         }
         if (method == "group.createPortal") {
             const std::wstring title = Utf8ToWide(req.value("title", std::string{}));
             const std::wstring dir = Utf8ToWide(req.value("directory", std::string{}));
-            if (dir.empty() || !std::filesystem::exists(dir)) {
+            if (!std::filesystem::path(dir).is_absolute() || !std::filesystem::is_directory(dir)) {
                 return R"({"ok":false,"error":"directory_not_found"})";
             }
-            std::string id;
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                id = workspaceModel.CreateFolderPortal(title, dir, {0.56f, 0.04f, 0.28f, 0.44f});
-            }
+            const auto id = workspaceModel.CreateFolderPortal(title, dir, workspaceModel.SuggestPlacement(0.28f, 0.44f));
             RefreshPortalItems(id);
-            PostMessageW(controlHwnd, kWmIpcAction, kActionSyncFences, 0);
+            SyncChangedGroups();
             return nlohmann::json{{"ok", true}, {"groupId", id}}.dump();
         }
         if (method == "group.delete") {
             const std::string id = req.value("groupId", std::string{});
-            bool ok = false;
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                ok = workspaceModel.DeleteGroup(id);
-            }
+            const bool ok = workspaceModel.DeleteGroup(id);
             if (ok) {
-                PostMessageW(controlHwnd, kWmIpcAction, kActionSyncFences, 0);
+                SyncChangedGroups();
             }
             return nlohmann::json{{"ok", ok}}.dump();
         }
@@ -603,7 +985,6 @@ struct CoreAppState {
         if (method == "organize.previewVirtual") {
             deskmaster::organizer::VirtualOrganizePlan plan;
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 plan = deskmaster::organizer::BuildVirtualOrganizePlan(workspaceModel, ruleEngine);
                 lastVirtualPlan = plan;
             }
@@ -630,25 +1011,20 @@ struct CoreAppState {
         if (method == "organize.applyVirtual") {
             std::string snapId;
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 if (lastVirtualPlan.planId.empty()) {
                     lastVirtualPlan = deskmaster::organizer::BuildVirtualOrganizePlan(workspaceModel, ruleEngine);
                 }
                 snapId = deskmaster::organizer::ApplyVirtualOrganizePlan(
                     workspaceModel, *database, configState.config.activeProfileId, lastVirtualPlan);
             }
-            PostMessageW(controlHwnd, kWmIpcAction, kActionSyncFences, 0);
+            SyncChangedGroups();
             return nlohmann::json{{"ok", true}, {"snapshotId", snapId}}.dump();
         }
         if (method == "organize.undoVirtual") {
             const std::string snapId = req.value("snapshotId", std::string{});
-            bool ok = false;
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                ok = deskmaster::organizer::UndoVirtualOrganize(workspaceModel, *database, snapId);
-            }
+            const bool ok = deskmaster::organizer::UndoVirtualOrganize(workspaceModel, *database, snapId);
             if (ok) {
-                PostMessageW(controlHwnd, kWmIpcAction, kActionSyncFences, 0);
+                SyncChangedGroups();
             }
             return nlohmann::json{{"ok", ok}}.dump();
         }
@@ -664,7 +1040,6 @@ struct CoreAppState {
 
             deskmaster::organizer::PhysicalOrganizePlan plan;
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 const auto items = workspaceModel.GetAllNonPortalItems();
                 plan = deskmaster::organizer::BuildPhysicalOrganizePlan(
                     items, ruleEngine, configState.config.app.managedDirectories, *database, keepBothIds);
@@ -713,7 +1088,6 @@ struct CoreAppState {
 
             std::string expectedToken;
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 auto it = pendingPhysicalConfirmTokens.find(batchId);
                 if (it != pendingPhysicalConfirmTokens.end()) {
                     expectedToken = it->second;
@@ -723,7 +1097,7 @@ struct CoreAppState {
 
             const auto execRes = deskmaster::organizer::ExecutePhysicalBatch(
                 *database, batchId, token, expectedToken, excludedOpIds);
-            PostMessageW(controlHwnd, kWmIpcAction, kActionRescanDesktop, 0);
+            RefreshDesktopItems();
             return nlohmann::json{
                 {"ok", execRes.finalStatus != "REJECTED"},
                 {"batchId", execRes.batchId},
@@ -757,7 +1131,6 @@ struct CoreAppState {
             const std::string batchId = req.value("batchId", std::string{});
             const auto undoPlan = deskmaster::organizer::BuildPhysicalUndoPlan(*database, batchId);
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 pendingUndoConfirmTokens[batchId] = undoPlan.confirmToken;
             }
             nlohmann::json itemsJson = nlohmann::json::array();
@@ -796,7 +1169,6 @@ struct CoreAppState {
 
             std::string expectedToken;
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
                 auto it = pendingUndoConfirmTokens.find(batchId);
                 if (it != pendingUndoConfirmTokens.end()) {
                     expectedToken = it->second;
@@ -806,7 +1178,7 @@ struct CoreAppState {
 
             const auto undoRes = deskmaster::organizer::ExecutePhysicalUndo(
                 *database, batchId, token, expectedToken, selectedOpIds);
-            PostMessageW(controlHwnd, kWmIpcAction, kActionRescanDesktop, 0);
+            RefreshDesktopItems();
             return nlohmann::json{
                 {"ok", undoRes.finalBatchStatus != "REJECTED"},
                 {"batchId", undoRes.batchId},
@@ -854,18 +1226,16 @@ struct CoreAppState {
             const bool applied = deskmaster::wallpaper::ApplySystemWallpaper(
                 spec.monitorId, comp.outputPath, database.get(), comp.cacheKey);
             if (applied) {
-                {
-                    std::lock_guard<std::mutex> lock(modelMutex);
-                    activeWallpaperPath = comp.outputPath;
-                    // Save wallpaper spec onto active profile for instant cached scene switching
-                    for (auto& p : profiles) {
-                        if (p.id == activeProfileId) {
-                            p.wallpaperSpec = spec;
-                            break;
-                        }
+                activeWallpaperPath = comp.outputPath;
+                for (auto& profile : profiles) {
+                    if (profile.id == activeProfileId) {
+                        profile.wallpaperSpec = spec;
+                        break;
                     }
                 }
-                PostMessageW(controlHwnd, kWmIpcAction, kActionApplyActiveProfileUi, 0);
+                configState.config.sceneSettings[activeProfileId].wallpaperJson = specStr;
+                RememberScene();
+                fenceManager->SetCurrentWallpaperPath(activeWallpaperPath);
             }
             return nlohmann::json{
                 {"ok", applied},
@@ -885,7 +1255,14 @@ struct CoreAppState {
                 }
             }
             if (restoredCount > 0) {
-                PostMessageW(controlHwnd, kWmIpcAction, kActionApplyActiveProfileUi, 0);
+                for (auto& profile : profiles) {
+                    if (profile.id == activeProfileId) {
+                        profile.wallpaperSpec.reset();
+                    }
+                }
+                configState.config.sceneSettings[activeProfileId].wallpaperJson.clear();
+                RememberScene();
+                fenceManager->SetCurrentWallpaperPath(activeWallpaperPath);
             }
             return nlohmann::json{{"ok", restoredCount > 0}, {"restoredMonitors", restoredCount}}.dump();
         }
@@ -898,11 +1275,8 @@ struct CoreAppState {
             if (!req.contains("spec") || !deskmaster::wallpaper::ParseCanvasSpecFromJson(req["spec"].dump(), spec)) {
                 return R"({"ok":false,"error":"invalid_areas"})";
             }
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                pendingAlignAreas = spec.areas;
-            }
-            PostMessageW(controlHwnd, kWmIpcAction, kActionApplyActiveProfileUi, 0);
+            fenceManager->AlignGroupsToWallpaperAreas(spec.areas);
+            ModelChanged();
             return nlohmann::json{{"ok", true}, {"alignedCount", spec.areas.size()}}.dump();
         }
         if (method == "theme.list") {
@@ -933,8 +1307,11 @@ struct CoreAppState {
         if (method == "theme.apply") {
             const std::string themeId = req.value("themeId", activeTheme.id);
             {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                if (const auto* found = FindThemeById(themeId); found != nullptr) {
+                const auto* found = FindThemeById(themeId);
+                if (!found) {
+                    return R"({"ok":false,"error":"unknown_theme"})";
+                }
+                if (req.contains("themeId")) {
                     activeTheme = *found;
                 }
                 if (req.contains("staticBlurEnabled") && req["staticBlurEnabled"].is_boolean()) {
@@ -947,7 +1324,13 @@ struct CoreAppState {
                     activeTheme.groupCornerRadiusDip = std::clamp(req["groupCornerRadiusDip"].get<float>(), 0.0f, 28.0f);
                 }
             }
-            PostMessageW(controlHwnd, kWmIpcAction, kActionApplyActiveProfileUi, 0);
+            for (auto& profile : profiles) {
+                if (profile.id == activeProfileId) {
+                    profile.themeId = activeTheme.id;
+                }
+            }
+            RememberScene();
+            fenceManager->SetActiveTheme(activeTheme);
             return nlohmann::json{
                 {"ok", true},
                 {"activeThemeId", activeTheme.id},
@@ -972,47 +1355,29 @@ struct CoreAppState {
         }
         if (method == "profile.switch") {
             const std::string pid = req.value("profileId", std::string{});
-            bool ok = false;
-            {
-                std::lock_guard<std::mutex> lock(modelMutex);
-                ok = SwitchSceneProfile(pid, true);
-            }
+            const bool ok = SwitchSceneProfile(pid, true);
             return nlohmann::json{{"ok", ok}, {"activeProfileId", activeProfileId}}.dump();
         }
-        if (method == "config.exportFile") {
-            const std::wstring dst = Utf8ToWide(req.value("targetPath", std::string{}));
-            if (dst.empty() || !configStore) {
-                return R"({"ok":false,"error":"invalid_target_path"})";
-            }
-            std::error_code ec;
-            std::filesystem::copy_file(configStore->GetPaths().configFile, dst, std::filesystem::copy_options::overwrite_existing, ec);
-            return nlohmann::json{{"ok", !ec}}.dump();
-        }
-        if (method == "config.importFile") {
-            const std::wstring src = Utf8ToWide(req.value("sourcePath", std::string{}));
-            if (src.empty() || !std::filesystem::exists(src) || !configStore) {
-                return R"({"ok":false,"error":"source_not_found"})";
-            }
-            // FR-122: Always save current config backup before importing, never auto-trigger physical organize!
-            configStore->Save(configState.config);
-            std::error_code ec;
-            std::filesystem::copy_file(src, configStore->GetPaths().configFile, std::filesystem::copy_options::overwrite_existing, ec);
-            if (!ec) {
-                PostMessageW(controlHwnd, kWmIpcAction, kActionReloadConfig, 0);
-            }
-            return nlohmann::json{{"ok", !ec}}.dump();
+        if (method == "config.save" || method == "config.exportFile" || method == "config.importFile" ||
+            method == "config.backupStatus" || method == "config.previewImport") {
+            return HandleBackup(method, req).dump();
         }
 
         if (method == "desktop.restoreSystem") {
-            PostMessageW(controlHwnd, kWmIpcAction, kActionRestoreSystem, 0);
+            fenceManager->SetAllFencesVisible(false);
+            hostManager.RestoreNativeIconsAndDismissGuard();
+            hostManager.SetHostVisible(false);
             return R"({"ok":true})";
         }
         if (method == "config.reloadAndApply") {
-            PostMessageW(controlHwnd, kWmIpcAction, kActionReloadConfig, 0);
+            if (!SaveIfDirty()) {
+                return R"({"ok":false,"error":"save_failed"})";
+            }
+            ApplyConfig(configStore->Load());
             return R"({"ok":true})";
         }
         if (method == "core.shutdown") {
-            PostMessageW(controlHwnd, kWmIpcAction, kActionShutdown, 0);
+            PostMessageW(controlHwnd, WM_CLOSE, 0, 0);
             return R"({"ok":true})";
         }
         return nlohmann::json{{"ok", false}, {"error", "unknown_method"}, {"method", method}}.dump();
@@ -1029,15 +1394,17 @@ void ShowTrayOrBlankMenu(CoreAppState* state, POINT pt) {
     }
 
     const bool fencesVis = state->fenceManager ? state->fenceManager->AreFencesVisible() : false;
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenHome, L"打开桌面大师主界面...");
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayToggleFences, fencesVis ? L"隐藏全部桌面卡片 (双击桌面空白)" : L"显示全部桌面卡片 (双击桌面空白)");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenHome, L"卡片管理…");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayToggleFences, fencesVis ? L"隐藏全部卡片" : L"显示全部卡片");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayNewVirtualFence, L"添加分组卡片");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayNewFolderPortal, L"添加文件夹卡片…");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayVirtualOrganize, L"图标归类…");
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayVirtualOrganize, L"一键整理桌面...");
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenSettings, L"更换卡片主题与风格...");
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenWallpaper, L"分块壁纸设置...");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenArchive, L"文件归档…");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenHistory, L"归档记录…");
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayNewVirtualFence, L"新建桌面卡片");
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayNewFolderPortal, L"添加文件夹窗口...");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenSettings, L"主题与场景…");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenWallpaper, L"分块壁纸…");
 
     wil::unique_hmenu profMenu(CreatePopupMenu());
     if (profMenu) {
@@ -1053,12 +1420,12 @@ void ShowTrayOrBlankMenu(CoreAppState* state, POINT pt) {
                 kCmdTrayProfileBase + static_cast<UINT>(i),
                 label.c_str());
         }
-        AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(profMenu.release()), L"切换使用场景");
+        AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(profMenu.release()), L"切换场景");
     }
 
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenHistory, L"文件归档撤销记录...");
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu.get(), MF_STRING, kCmdTrayRestoreDesktop, L"恢复系统原桌面");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayOpenBackup, L"桌面备份…");
+    AppendMenuW(menu.get(), MF_STRING, kCmdTrayRestoreDesktop, L"恢复系统桌面");
     AppendMenuW(menu.get(), MF_STRING, kCmdTrayExit, L"退出桌面大师");
 
     SetForegroundWindow(state->controlHwnd);
@@ -1068,6 +1435,18 @@ void ShowTrayOrBlankMenu(CoreAppState* state, POINT pt) {
 
 LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<CoreAppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    if (state && state->wmSettings && msg == state->wmSettings) {
+        HWND window = reinterpret_cast<HWND>(lParam);
+        if (state->OwnsSettingsWindow(window)) {
+            state->settingsWindow = window;
+            if (state->pendingSettingsPage) {
+                state->ActivateSettings(*state->pendingSettingsPage);
+                state->pendingSettingsPage.reset();
+            }
+        }
+        return 0;
+    }
 
     if (state != nullptr && state->wmTaskbarCreated != 0 && msg == state->wmTaskbarCreated) {
         state->RegisterTrayIcon();
@@ -1085,6 +1464,18 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
             return 0;
         }
+        case WM_INPUT:
+            if (state && !state->sessionLocked && !state->fullscreenSuspended) {
+                state->hostManager.OnRawMouseInput(reinterpret_cast<HRAWINPUT>(lParam));
+            }
+            break;  // DefWindowProc handles foreground raw input cleanup.
+        case kWmIpcExecute:
+            // A modal menu or OLE drag can pump messages while holding model
+            // references. Only run mutations back in the outer message loop.
+            if (state) {
+                state->ipcReady = true;
+            }
+            return 0;
         case kWmTrayCallback: {
             if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
                 POINT pt{};
@@ -1140,7 +1531,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 const int idx = static_cast<int>(wParam) - kHotKeyProfileBase;
                 if (idx >= 0 && static_cast<size_t>(idx) < state->profiles.size()) {
                     const std::string pid = state->profiles[static_cast<size_t>(idx)].id;
-                    (void)state->SwitchSceneProfile(pid, false);
+                    (void)state->SwitchSceneProfile(pid, true);
                 }
             }
             return 0;
@@ -1162,6 +1553,10 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_TIMER: {
+            if (wParam == kTimerSaveWorkspace && state) {
+                state->SaveIfDirty();
+                return 0;
+            }
             if (wParam == kTimerDisplayDebounce) {
                 // Immediately kill one-shot timer so idle CPU stays strictly 0.00%
                 KillTimer(hwnd, kTimerDisplayDebounce);
@@ -1182,6 +1577,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 const bool unlockedNow = (wParam == WTS_SESSION_UNLOCK || wParam == WTS_REMOTE_CONNECT || wParam == WTS_CONSOLE_CONNECT);
                 if (lockedNow && !state->sessionLocked) {
                     state->sessionLocked = true;
+                    if (state->fenceManager) state->fenceManager->SetToolsPaused(true);
                     if (state->iconCache) {
                         state->iconCache->SetPaused(true);
                     }
@@ -1190,6 +1586,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                 } else if (unlockedNow && state->sessionLocked) {
                     state->sessionLocked = false;
+                    if (state->fenceManager) state->fenceManager->SetToolsPaused(state->fullscreenSuspended);
                     if (state->iconCache && !state->fullscreenSuspended) {
                         state->iconCache->SetPaused(false);
                     }
@@ -1207,6 +1604,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     const bool isFullscreen = (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_BUSY);
                     if (isFullscreen != state->fullscreenSuspended) {
                         state->fullscreenSuspended = isFullscreen;
+                        if (state->fenceManager) state->fenceManager->SetToolsPaused(isFullscreen || state->sessionLocked);
                         if (state->iconCache) {
                             state->iconCache->SetPaused(state->sessionLocked || state->fullscreenSuspended);
                         }
@@ -1215,57 +1613,6 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         }
                     }
                 }
-            }
-            return 0;
-        }
-        case kWmIpcAction: {
-            if (state == nullptr) {
-                return 0;
-            }
-            if (wParam == kActionToggleHost) {
-                state->hostManager.SetHostVisible(!state->hostManager.IsHostVisible());
-            } else if (wParam == kActionToggleAllFences && state->fenceManager) {
-                state->fenceManager->ToggleAllFencesVisible();
-            } else if (wParam == kActionSyncFences && state->fenceManager) {
-                state->fenceManager->SyncAndRenderAll();
-            } else if (wParam == kActionRescanDesktop) {
-                state->RefreshDesktopItems();
-            } else if (wParam == kActionApplyActiveProfileUi && state->fenceManager) {
-                std::vector<deskmaster::wallpaper::WallpaperAreaSpec> alignAreas;
-                deskmaster::theme::ThemeConfig th;
-                std::filesystem::path wpPath;
-                bool hideAll = false;
-                std::unordered_set<std::string> hiddenIds;
-                {
-                    std::lock_guard<std::mutex> lock(state->modelMutex);
-                    alignAreas.swap(state->pendingAlignAreas);
-                    th = state->activeTheme;
-                    wpPath = state->activeWallpaperPath;
-                    for (const auto& p : state->profiles) {
-                        if (p.id == state->activeProfileId) {
-                            hideAll = p.hideAllFences;
-                            hiddenIds = p.hiddenGroupIds;
-                            break;
-                        }
-                    }
-                }
-                if (!alignAreas.empty()) {
-                    state->fenceManager->AlignGroupsToWallpaperAreas(alignAreas);
-                }
-                state->fenceManager->SetCurrentWallpaperPath(wpPath);
-                state->fenceManager->SetActiveTheme(th);
-                state->fenceManager->ApplyProfileVisibility(hideAll, hiddenIds);
-            } else if (wParam == kActionRestoreSystem) {
-                if (state->fenceManager) {
-                    state->fenceManager->SetAllFencesVisible(false);
-                }
-                state->hostManager.RestoreNativeIconsAndDismissGuard();
-                state->hostManager.SetHostVisible(false);
-            } else if (wParam == kActionReloadConfig && state->configStore) {
-                state->configState = state->configStore->Load();
-                state->CompileRules();
-            } else if (wParam == kActionShutdown) {
-                DestroyWindow(hwnd);
             }
             return 0;
         }
@@ -1286,32 +1633,27 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     state->LaunchOrFocusSettingsUi(L"organize");
                     return 0;
                 case kCmdTrayNewVirtualFence: {
-                    {
-                        std::lock_guard<std::mutex> lock(state->modelMutex);
-                        (void)state->workspaceModel.CreateVirtualFence(L"新建桌面卡片", {0.35f, 0.30f, 0.24f, 0.36f});
-                    }
-                    if (state->fenceManager) {
-                        state->fenceManager->SyncAndRenderAll();
-                    }
+                    (void)state->workspaceModel.CreateVirtualFence(L"新建分组卡片", state->workspaceModel.SuggestPlacement(0.24f, 0.36f));
+                    state->SyncChangedGroups();
                     return 0;
                 }
                 case kCmdTrayNewFolderPortal: {
                     const std::wstring dir = PickFolderDialog(hwnd);
                     if (!dir.empty()) {
-                        std::string pid;
-                        {
-                            std::lock_guard<std::mutex> lock(state->modelMutex);
-                            pid = state->workspaceModel.CreateFolderPortal(L"", dir, {0.56f, 0.04f, 0.28f, 0.44f});
-                        }
+                        const auto pid = state->workspaceModel.CreateFolderPortal(L"", dir, state->workspaceModel.SuggestPlacement(0.28f, 0.44f));
                         state->RefreshPortalItems(pid);
-                        if (state->fenceManager) {
-                            state->fenceManager->SyncAndRenderAll();
-                        }
+                        state->SyncChangedGroups();
                     }
                     return 0;
                 }
                 case kCmdTrayOpenWallpaper:
                     state->LaunchOrFocusSettingsUi(L"wallpaper");
+                    return 0;
+                case kCmdTrayOpenArchive:
+                    state->LaunchOrFocusSettingsUi(L"archive");
+                    return 0;
+                case kCmdTrayOpenBackup:
+                    state->LaunchOrFocusSettingsUi(L"backup");
                     return 0;
                 case kCmdTrayOpenHistory:
                     state->LaunchOrFocusSettingsUi(L"history");
@@ -1333,7 +1675,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (LOWORD(wParam) >= kCmdTrayProfileBase &&
                         LOWORD(wParam) < kCmdTrayProfileBase + state->profiles.size()) {
                         const auto& pid = state->profiles[LOWORD(wParam) - kCmdTrayProfileBase].id;
-                        (void)state->SwitchSceneProfile(pid, false);
+                        (void)state->SwitchSceneProfile(pid, true);
                         return 0;
                     }
                     break;
@@ -1344,6 +1686,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return TRUE;
         case WM_ENDSESSION:
             if (wParam == TRUE && state != nullptr) {
+                state->SaveIfDirty();
                 if (state->fenceManager) {
                     state->fenceManager->DetachAll();
                 }
@@ -1354,6 +1697,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DESTROY: {
             if (state != nullptr) {
                 KillTimer(hwnd, kTimerDisplayDebounce);
+                state->SaveIfDirty();
                 if (state->foregroundHook != nullptr) {
                     UnhookWinEvent(state->foregroundHook);
                     state->foregroundHook = nullptr;
@@ -1363,6 +1707,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     WTSUnRegisterSessionNotification(hwnd);
                     state->wtsRegistered = false;
                 }
+                state->hostManager.EnableBlankClicks(nullptr, false);
                 state->UnregisterProfileHotkeys();
                 if (state->shellNotifyRegId != 0) {
                     SHChangeNotifyDeregister(state->shellNotifyRegId);
@@ -1371,9 +1716,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (state->dirWatcher) {
                     state->dirWatcher->Stop();
                 }
-                if (state->ipcServer) {
-                    state->ipcServer->Stop();
-                }
+                state->CancelPendingIpc();
                 if (state->iconCache) {
                     state->iconCache->Stop();
                 }
@@ -1534,28 +1877,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         state.workspaceModel,
         *state.iconCache,
         deskmaster::ui::FenceManagerCallbacks{
-            .onModelMutated = []() {},
+            .onModelMutated = [&state] { state.ModelChanged(); },
             .onPortalDirectoryChanged =
-                [&state](const std::string& portalId) { state.RefreshPortalItems(portalId); },
+                [&state](const std::string& portalId) {
+                    state.RefreshPortalItems(portalId);
+                    state.ScheduleSave();
+                },
             .onRequestRescanDesktop = [&state]() { state.RefreshDesktopItems(); },
         });
 
-    // Start IPC server & tray BEFORE initial desktop scan so Core responds within <200ms on cold start (NFR-P03)
+    // Accept connections during startup. Requests run once the UI loop is ready.
     const std::wstring pipeName = deskmaster::ipc::BuildDefaultPipeName(customPipeSuffix);
     state.ipcServer = std::make_unique<deskmaster::ipc::IpcPipeServer>(
         pipeName,
         [&state](const std::string& requestJson, const deskmaster::ipc::ClientContext&) -> std::string {
-            return state.HandleIpcRequest(requestJson);
+            return state.DispatchIpc(requestJson);
         });
     (void)state.ipcServer->Start();
 
     state.RegisterTrayIcon();
 
-    state.fenceManager->AttachToHost(state.hostManager.GetHostHwnd());
-    state.fenceManager->SetCurrentWallpaperPath(state.activeWallpaperPath);
-    state.fenceManager->SetActiveTheme(state.activeTheme);
-    state.RefreshDesktopItems();
-    state.StartDirectoryWatches();
+    state.RestoreWorkspace();
+    state.LoadWorkspaceWindows();
     state.RegisterShellChangeNotify();
     state.RegisterProfileHotkeys();
 
@@ -1579,7 +1922,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        if (state.ipcReady) {
+            state.ExecutePendingIpc();
+        }
     }
+    // Join outside the window procedure so destruction during a nested
+    // message loop cannot deadlock a worker awaiting the current task.
+    state.CancelPendingIpc();
+    state.ipcServer->Stop();
 
     controlHwnd.release();
     return static_cast<int>(msg.wParam);

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace deskmaster::config {
@@ -36,12 +37,22 @@ struct AppSettings {
     CacheLimitsConfig cacheLimits;
 };
 
+struct SceneSettings {
+    std::string themeId;
+    bool staticBlurEnabled = true;
+    int32_t staticBlurRadiusPx = 18;
+    float groupCornerRadiusDip = 22.0f;
+    std::string wallpaperJson;
+};
+
 struct ConfigDocument {
     uint32_t schemaVersion = kCurrentSchemaVersion;
     uint64_t configRevision = 1;
     std::string updatedAtUtc;
     AppSettings app;
     std::string activeProfileId = "profile-default";
+    std::string workspaceJson;
+    std::unordered_map<std::string, SceneSettings> sceneSettings;
     std::string rawExtraJson;  // Preserves future/UI sections (monitors/themes/rules/profiles) verbatim
 };
 
@@ -63,6 +74,9 @@ struct ConfigLoadResult {
     std::string warningMessage;
 };
 
+// Named restore points are independent of the rotating autosave history.
+enum class Snapshot { Manual, BeforeRestore };
+
 class ConfigStore {
 public:
     explicit ConfigStore(DataPaths paths);
@@ -74,9 +88,15 @@ public:
     [[nodiscard]] static ConfigDocument CreateDefaultConfig(bool isPortable);
 
     [[nodiscard]] ConfigLoadResult Load() const;
+    // Read without replacing the live config or rotating backups.
+    [[nodiscard]] static bool TryReadFile(const std::filesystem::path& file, ConfigDocument& doc);
 
     // Atomically writes config.json with FlushFileBuffers + ReplaceFileW and rotates up to 5 backups.
     void Save(ConfigDocument& doc) const;
+
+    [[nodiscard]] std::filesystem::path SnapshotPath(Snapshot slot) const;
+    void SaveSnapshot(Snapshot slot, const ConfigDocument& doc) const;
+    void ExportBackup(const std::filesystem::path& target, const ConfigDocument& doc) const;
 
     [[nodiscard]] const DataPaths& GetPaths() const noexcept { return m_paths; }
 

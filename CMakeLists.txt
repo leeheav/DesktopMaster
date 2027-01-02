@@ -16,6 +16,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
+# With a UTF-8 console and Chinese MSVC, CMake can decode /showIncludes as
+# GBK during compiler detection. Ninja then silently records zero headers.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_CL_SHOWINCLUDES_PREFIX MATCHES "^娉ㄦ剰:")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+endif()
+
 option(DESKMASTER_ENABLE_TESTS "Build DeskMaster GoogleTest unit tests" ON)
 option(DESKMASTER_ENABLE_ASAN "Enable MSVC AddressSanitizer in Debug builds" OFF)
 

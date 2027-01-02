@@ -19,7 +19,7 @@ constexpr float kGridCellW = 88.0f;
 constexpr float kGridCellH = 92.0f;
 constexpr float kListRowH = 34.0f;
 constexpr float kContentPad = 12.0f;
-constexpr float kResizeMargin = 8.0f;
+constexpr float kResizeMargin = 9.0f;
 
 struct GridGeometry {
     int cols = 1;
@@ -67,6 +67,84 @@ D2D1_RECT_F GetPortalUpBtnRect(int widthPx, float dpiScale) {
 
 bool PtInRectF(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+D2D1_RECT_F ToolButtonRect(const FenceRenderInput& in, int i) {
+    const float d = in.dpiScale;
+    const float step = (in.widthPx - 30 * d) / 3;
+    const float x = 12 * d + i * step;
+    return D2D1::RectF(x, in.heightPx - 44 * d, x + step - 5 * d, in.heightPx - 16 * d);
+}
+
+void DrawTool(ID2D1RenderTarget* rt, IDWriteFactory* factory, const FenceRenderInput& in,
+              ID2D1Brush* text, ID2D1Brush* accent, ID2D1Brush* tint, ID2D1Brush* surface) {
+    const auto& view = *in.tool;
+    const float d = in.dpiScale;
+    const float w = static_cast<float>(in.widthPx);
+    const float h = static_cast<float>(in.heightPx);
+    const float top = FenceRenderer::ComputeTitleBarHeightPx(d) + 4 * d;
+    const bool actions = !view.buttons[0].empty();
+    const float end = h - (actions ? 48 : 12) * d;
+    const float space = std::max(1.0f, end - top);
+    const float pad = 16 * d;
+    auto format = [&](float size, bool bold, bool multiline = false) {
+        wil::com_ptr<IDWriteTextFormat> fmt;
+        if (SUCCEEDED(factory->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
+            bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &fmt))) {
+            fmt->SetTextAlignment(multiline ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_CENTER);
+            fmt->SetParagraphAlignment(multiline ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt->SetWordWrapping(multiline ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        return fmt;
+    };
+    auto label = [&](std::wstring_view s, IDWriteTextFormat* fmt, D2D1_RECT_F rect, ID2D1Brush* brush) {
+        if (fmt) rt->DrawTextW(s.data(), static_cast<UINT32>(s.size()), fmt, rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    auto smallFormat = format(11.5f * d, false);
+    auto body = format(13 * d, true);
+    if (actions) {
+        for (int i = 0; i < 3; ++i) {
+            const auto rect = ToolButtonRect(in, i);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(rect, 10 * d, 10 * d), i == 0 ? tint : surface);
+            label(view.buttons[i], smallFormat.get(), rect, text);
+        }
+    }
+    if (view.layout == tools::Layout::Note) {
+        auto note = format(14 * d, false, true);
+        label(in.group->toolText.empty() ? L"双击这里写下备忘…" : in.group->toolText,
+              note.get(), D2D1::RectF(pad, top + 6 * d, w - pad, end - 20 * d), text);
+        label(L"双击编辑  ·  点击别处保存", smallFormat.get(), D2D1::RectF(pad, end - 19*d, w - pad, end), text);
+    } else if (view.layout == tools::Layout::Calendar) {
+        const float cellH = space / 8;
+        const float cellW = (w - pad * 2) / 7;
+        auto day = format(std::clamp(cellH * 0.65f, 8 * d, 13 * d), false);
+        label(view.value, body.get(), D2D1::RectF(0, top, w, top + cellH), text);
+        for (int i = 0; i < 7 + view.firstColumn + view.days; ++i) {
+            const int n = i - 6 - view.firstColumn;
+            if (i >= 7 && n < 1) continue;
+            const float x = pad + i % 7 * cellW, y = top + (1 + i / 7) * cellH;
+            const auto rect = D2D1::RectF(x, y, x + cellW, y + cellH);
+            if (n > 0 && n == view.today) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(rect, 7*d, 7*d), tint);
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(rect, 7*d, 7*d), accent, d);
+            }
+            label(i < 7 ? std::wstring(1, L"一二三四五六日"[i]) : std::to_wstring(n), day.get(), rect, text);
+        }
+    } else {
+        const float size = std::min({38 * d, space * 0.46f, (w - 2*pad) /
+            (0.62f * static_cast<float>(std::max<size_t>(1, view.value.size())))});
+        auto large = format(std::max(12 * d, size), true);
+        const float mid = top + space * (view.fraction < 0 ? 0.62f : 0.55f);
+        label(view.value, large.get(), D2D1::RectF(pad, top, w - pad, mid), text);
+        label(view.caption, smallFormat.get(), D2D1::RectF(pad, mid, w - pad, end - (view.fraction < 0 ? 0 : 15*d)), text);
+        if (view.fraction >= 0) {
+            auto track = D2D1::RectF(pad, end - 11*d, w - pad, end - 5*d);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(track, 3*d, 3*d), surface);
+            track.right = pad + (w - pad*2) * view.fraction;
+            rt->FillRoundedRectangle(D2D1::RoundedRect(track, 3*d, 3*d), accent);
+        }
+    }
 }
 
 D2D1_COLOR_F ArgbToColorF(uint32_t argb) noexcept {
@@ -166,7 +244,7 @@ FenceHitTestResult FenceRenderer::HitTest(const FenceRenderInput& input, POINT c
     if (!input.group->locked && !input.group->rolledUp) {
         const bool onRight = x >= input.widthPx - margin;
         const bool onBottom = y >= input.heightPx - margin;
-        if (onRight && onBottom) {
+        if (x >= input.widthPx - 24 * dpi && y >= input.heightPx - 24 * dpi) {
             res.region = FenceHitRegion::ResizeBottomRight;
             return res;
         }
@@ -185,7 +263,7 @@ FenceHitTestResult FenceRenderer::HitTest(const FenceRenderInput& input, POINT c
             res.region = FenceHitRegion::RollUpButton;
             return res;
         }
-        if (PtInRectF(GetViewModeBtnRect(input.widthPx, dpi), x, y)) {
+        if (input.group->type != model::GroupType::Tool && PtInRectF(GetViewModeBtnRect(input.widthPx, dpi), x, y)) {
             res.region = FenceHitRegion::ViewModeButton;
             return res;
         }
@@ -204,6 +282,19 @@ FenceHitTestResult FenceRenderer::HitTest(const FenceRenderInput& input, POINT c
         return res;
     }
 
+    if (input.group->type == model::GroupType::Tool) {
+        res.region = FenceHitRegion::ContentEmpty;
+        if (input.tool && !input.tool->buttons[0].empty()) {
+            for (int i = 0; i < 3; ++i) {
+                if (PtInRectF(ToolButtonRect(input, i), x, y)) {
+                    res.region = FenceHitRegion::ToolButton;
+                    res.itemIndex = i;
+                    break;
+                }
+            }
+        }
+        return res;
+    }
     const float pad = kContentPad * dpi;
     if (input.group->viewMode == model::ViewMode::List) {
         const float rowH = kListRowH * dpi;
@@ -490,7 +581,7 @@ bool FenceRenderer::RenderToLayeredWindow(
 
     const float titleLeft = (style == theme::ThemeVisualStyle::CartoonPop) ? (20.0f * dpi) : (16.0f * dpi);
     const float btnReserve = (input.group->type == model::GroupType::FolderPortal) ? (108.0f * dpi) : (78.0f * dpi);
-    const float countPillW = 34.0f * dpi;
+    const float countPillW = input.tool ? 0 : 34.0f * dpi;
     const float titleRight = std::max(titleLeft + 40.0f * dpi, static_cast<float>(w) - btnReserve - countPillW - 10.0f * dpi);
 
     rt->DrawTextW(
@@ -500,13 +591,15 @@ bool FenceRenderer::RenderToLayeredWindow(
         D2D1::RectF(titleLeft, 2.0f * dpi, titleRight, titleH),
         titleTextBrush.get());
 
-    // Item count capsule pill
-    const std::wstring countStr = std::to_wstring(input.items.size());
-    const float pillH = 20.0f * dpi;
-    const float pillTop = (titleH - pillH) * 0.5f + 1.0f * dpi;
-    const D2D1_RECT_F countRect = D2D1::RectF(titleRight + 4.0f * dpi, pillTop, titleRight + 4.0f * dpi + countPillW, pillTop + pillH);
-    rt->FillRoundedRectangle(D2D1::RoundedRect(countRect, pillH * 0.5f, pillH * 0.5f), pillBgBrush.get());
-    rt->DrawTextW(countStr.c_str(), static_cast<UINT32>(countStr.size()), countFormat.get(), countRect, titleTextBrush.get());
+    if (!input.tool) {
+        // Item count capsule pill
+        const std::wstring countStr = std::to_wstring(input.items.size());
+        const float pillH = 20.0f * dpi;
+        const float pillTop = (titleH - pillH) * 0.5f + 1.0f * dpi;
+        const D2D1_RECT_F countRect = D2D1::RectF(titleRight + 4.0f * dpi, pillTop, titleRight + 4.0f * dpi + countPillW, pillTop + pillH);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(countRect, pillH * 0.5f, pillH * 0.5f), pillBgBrush.get());
+        rt->DrawTextW(countStr.c_str(), static_cast<UINT32>(countStr.size()), countFormat.get(), countRect, titleTextBrush.get());
+    }
 
     // Header action pills: RollUp, ViewMode, and Portal-Up
     const auto drawHeaderButton = [&](const D2D1_RECT_F& r, const wchar_t* glyph, ID2D1Brush* fg) {
@@ -514,7 +607,9 @@ bool FenceRenderer::RenderToLayeredWindow(
         rt->DrawTextW(glyph, 1, glyphFormat.get(), r, fg);
     };
     drawHeaderButton(GetRollUpBtnRect(input.widthPx, dpi), input.group->rolledUp ? L"▸" : L"▾", subTextBrush.get());
-    drawHeaderButton(GetViewModeBtnRect(input.widthPx, dpi), (input.group->viewMode == model::ViewMode::List) ? L"⊞" : L"☰", subTextBrush.get());
+    if (!input.tool) {
+        drawHeaderButton(GetViewModeBtnRect(input.widthPx, dpi), (input.group->viewMode == model::ViewMode::List) ? L"⊞" : L"☰", subTextBrush.get());
+    }
     if (input.group->type == model::GroupType::FolderPortal &&
         input.group->portalCurrentDirectory != input.group->portalRootDirectory) {
         drawHeaderButton(GetPortalUpBtnRect(input.widthPx, dpi), L"↑", accentBrush.get());
@@ -528,7 +623,10 @@ bool FenceRenderer::RenderToLayeredWindow(
 
         const uint32_t iconPx = static_cast<uint32_t>(std::round(((input.group->viewMode == model::ViewMode::List) ? 20.0f : activeTheme.iconSizeDip) * dpi));
 
-        if (input.group->viewMode == model::ViewMode::List) {
+        if (input.tool) {
+            DrawTool(rt.get(), m_impl->dwriteFactory.get(), input, textBrush.get(), accentBrush.get(),
+                     selectBrush.get(), pillBgBrush.get());
+        } else if (input.group->viewMode == model::ViewMode::List) {
             const float rowH = kListRowH * dpi;
             const float totalH = static_cast<float>(input.items.size()) * rowH + pad * 1.4f;
             maxScrollPx = std::max(0.0f, totalH - (static_cast<float>(h) - titleH));
@@ -640,6 +738,14 @@ bool FenceRenderer::RenderToLayeredWindow(
         }
 
         rt->PopAxisAlignedClip();
+    }
+
+    if (!input.group->locked && !input.group->rolledUp) {
+        // Inset the grip from the transparent corner so it is also clickable.
+        for (float offset : {19.0f, 14.0f}) {
+            rt->DrawLine(D2D1::Point2F(w - offset*dpi, h - 10*dpi),
+                         D2D1::Point2F(w - 10*dpi, h - offset*dpi), textBrush.get(), 1.4f*dpi);
+        }
     }
 
     // ---- 5. Signature Outer Border & Theme Ornaments ----

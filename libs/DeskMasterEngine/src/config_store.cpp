@@ -1,4 +1,6 @@
 #include "deskmaster/config_store.h"
+#include "deskmaster/desktop_model.h"
+#include "deskmaster/wallpaper_composer.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -73,6 +75,21 @@ nlohmann::json SerializeDocument(const ConfigDocument& doc) {
     root["configRevision"] = doc.configRevision;
     root["updatedAtUtc"] = doc.updatedAtUtc;
     root["activeProfileId"] = doc.activeProfileId;
+    if (!doc.workspaceJson.empty()) {
+        root["workspace"] = nlohmann::json::parse(doc.workspaceJson);
+    }
+    for (const auto& [id, scene] : doc.sceneSettings) {
+        auto& entry = root["sceneSettings"][id];
+        entry["themeId"] = scene.themeId;
+        entry["staticBlurEnabled"] = scene.staticBlurEnabled;
+        entry["staticBlurRadiusPx"] = scene.staticBlurRadiusPx;
+        entry["groupCornerRadiusDip"] = scene.groupCornerRadiusDip;
+        if (scene.wallpaperJson.empty()) {
+            entry.erase("wallpaper");
+        } else {
+            entry["wallpaper"] = nlohmann::json::parse(scene.wallpaperJson);
+        }
+    }
 
     nlohmann::json dirsJson = nlohmann::json::array();
     for (const auto& dir : doc.app.managedDirectories) {
@@ -138,7 +155,10 @@ bool TryParseAndValidateFile(const std::filesystem::path& filePath, ConfigDocume
 
     nlohmann::json root;
     try {
-        root = nlohmann::json::parse(content);
+        root = nlohmann::json::parse(content, [](int depth, auto, auto&) {
+            if (depth > 64) throw std::invalid_argument("Configuration is nested too deeply.");
+            return true;
+        });
     } catch (...) {
         return false;
     }
@@ -149,7 +169,7 @@ bool TryParseAndValidateFile(const std::filesystem::path& filePath, ConfigDocume
     if (!root.contains("schemaVersion") || !root["schemaVersion"].is_number_unsigned()) {
         return false;
     }
-    const uint32_t schemaVer = root["schemaVersion"].get<uint32_t>();
+    const auto schemaVer = root["schemaVersion"].get<uint64_t>();
     if (schemaVer == 0 || schemaVer > kCurrentSchemaVersion) {
         return false;
     }
@@ -158,7 +178,39 @@ bool TryParseAndValidateFile(const std::filesystem::path& filePath, ConfigDocume
     }
 
     ConfigDocument doc{};
-    doc.schemaVersion = schemaVer;
+    doc.schemaVersion = static_cast<uint32_t>(schemaVer);
+    if (root.contains("workspace")) {
+        doc.workspaceJson = root.at("workspace").dump();
+        if (!model::DesktopWorkspaceModel{}.ImportStateJson(doc.workspaceJson)) {
+            return false;
+        }
+    }
+    if (root.contains("sceneSettings")) {
+        const auto& settings = root.at("sceneSettings");
+        if (!settings.is_object()) {
+            return false;
+        }
+        for (const auto& [id, entry] : settings.items()) {
+            auto& scene = doc.sceneSettings[id];
+            entry.at("themeId").get_to(scene.themeId);
+            entry.at("staticBlurEnabled").get_to(scene.staticBlurEnabled);
+            const auto& radius = entry.at("staticBlurRadiusPx");
+            const auto& corner = entry.at("groupCornerRadiusDip");
+            if (!radius.is_number_integer() || radius < 2 || radius > 32 ||
+                !corner.is_number() || corner < 0 || corner > 28) {
+                return false;
+            }
+            radius.get_to(scene.staticBlurRadiusPx);
+            corner.get_to(scene.groupCornerRadiusDip);
+            if (entry.contains("wallpaper")) {
+                scene.wallpaperJson = entry.at("wallpaper").dump();
+                wallpaper::WallpaperCanvasSpec spec;
+                if (!wallpaper::ParseCanvasSpecFromJson(scene.wallpaperJson, spec)) {
+                    return false;
+                }
+            }
+        }
+    }
     doc.configRevision = root.value("configRevision", static_cast<uint64_t>(1));
     doc.updatedAtUtc = root.value("updatedAtUtc", std::string{});
     doc.activeProfileId = root.value("activeProfileId", std::string{"profile-default"});
@@ -201,13 +253,13 @@ bool TryParseAndValidateFile(const std::filesystem::path& filePath, ConfigDocume
     return true;
 }
 
-void WriteFileDurable(const std::filesystem::path& targetPath, const std::string& bytes) {
+void WriteFileDurable(const std::filesystem::path& targetPath, const std::string& bytes, DWORD creation = CREATE_ALWAYS) {
     wil::unique_hfile file(CreateFileW(
         targetPath.c_str(),
         GENERIC_WRITE,
         0,
         nullptr,
-        CREATE_ALWAYS,
+        creation,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
         nullptr));
     if (!file) {
@@ -226,6 +278,25 @@ void WriteFileDurable(const std::filesystem::path& targetPath, const std::string
 
     if (!FlushFileBuffers(file.get())) {
         throw std::runtime_error("FlushFileBuffers failed for atomic config temp file.");
+    }
+}
+
+// Stage beside the destination so a failed write never truncates an existing backup.
+void WriteBackupAtomically(const std::filesystem::path& target, ConfigDocument doc) {
+    if (doc.workspaceJson.empty()) throw std::invalid_argument("Missing workspace");
+    doc.updatedAtUtc = CurrentUtcIso8601();
+    GUID id{};
+    wchar_t name[40]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, static_cast<int>(std::size(name)))) {
+        throw std::runtime_error("Could not create backup name");
+    }
+    const auto temp = target.parent_path() / (std::wstring(name) + L".tmp");
+    const auto cleanup = wil::scope_exit([&] { DeleteFileW(temp.c_str()); });
+    WriteFileDurable(temp, SerializeDocument(doc).dump(2), CREATE_NEW);
+    ConfigDocument verified;
+    if (!ConfigStore::TryReadFile(temp, verified) ||
+        !MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        throw std::runtime_error("Could not commit backup");
     }
 }
 
@@ -315,13 +386,21 @@ std::string ConfigStore::ArchiveCorruptFile(const std::filesystem::path& badFile
     return WideToUtf8(archivePath.wstring());
 }
 
+bool ConfigStore::TryReadFile(const std::filesystem::path& file, ConfigDocument& doc) {
+    try {
+        return TryParseAndValidateFile(file, doc);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 ConfigLoadResult ConfigStore::Load() const {
     EnsureDirectories();
     ConfigLoadResult result{};
 
     // Case 1: Primary config.json exists and is valid.
     if (std::filesystem::exists(m_paths.configFile)) {
-        if (TryParseAndValidateFile(m_paths.configFile, result.config)) {
+        if (TryReadFile(m_paths.configFile, result.config)) {
             result.config.app.portableMode = m_paths.isPortable;
             return result;
         }
@@ -330,7 +409,7 @@ ConfigLoadResult ConfigStore::Load() const {
         result.corruptArchivePath = ArchiveCorruptFile(m_paths.configFile);
         for (size_t i = 1; i <= kMaxBackupSnapshots; ++i) {
             const auto bakPath = GetBackupPath(i);
-            if (std::filesystem::exists(bakPath) && TryParseAndValidateFile(bakPath, result.config)) {
+            if (std::filesystem::exists(bakPath) && TryReadFile(bakPath, result.config)) {
                 result.config.app.portableMode = m_paths.isPortable;
                 result.recoveredFromBackup = true;
                 result.recoveredSource = WideToUtf8(bakPath.wstring());
@@ -353,7 +432,7 @@ ConfigLoadResult ConfigStore::Load() const {
     // Case 2: Primary config.json missing, check if backup exists (e.g. crash right after rename).
     for (size_t i = 1; i <= kMaxBackupSnapshots; ++i) {
         const auto bakPath = GetBackupPath(i);
-        if (std::filesystem::exists(bakPath) && TryParseAndValidateFile(bakPath, result.config)) {
+        if (std::filesystem::exists(bakPath) && TryReadFile(bakPath, result.config)) {
             result.config.app.portableMode = m_paths.isPortable;
             result.recoveredFromBackup = true;
             result.recoveredSource = WideToUtf8(bakPath.wstring());
@@ -369,6 +448,29 @@ ConfigLoadResult ConfigStore::Load() const {
     result.createdDefault = true;
     Save(result.config);
     return result;
+}
+
+std::filesystem::path ConfigStore::SnapshotPath(Snapshot slot) const {
+    return m_paths.backupDir / (slot == Snapshot::Manual ? L"manual.json" : L"before-restore.json");
+}
+
+void ConfigStore::SaveSnapshot(Snapshot slot, const ConfigDocument& doc) const {
+    EnsureDirectories();
+    WriteBackupAtomically(SnapshotPath(slot), doc);
+}
+
+void ConfigStore::ExportBackup(const std::filesystem::path& target, const ConfigDocument& doc) const {
+    if (!target.is_absolute() || _wcsicmp(target.extension().c_str(), L".json") != 0 ||
+        target.native().find(L'\0') != std::wstring::npos ||
+        target.filename().native().find(L':') != std::wstring::npos ||
+        std::filesystem::equivalent(target.parent_path(), m_paths.backupDir) ||
+        (std::filesystem::equivalent(target.parent_path(), m_paths.dataDir) &&
+         _wcsicmp(target.filename().c_str(), m_paths.configFile.filename().c_str()) == 0) ||
+        (std::filesystem::exists(target) && std::filesystem::exists(m_paths.configFile) &&
+         std::filesystem::equivalent(target, m_paths.configFile))) {
+        throw std::invalid_argument("Choose a separate JSON backup file");
+    }
+    WriteBackupAtomically(target, doc);
 }
 
 void ConfigStore::Save(ConfigDocument& doc) const {

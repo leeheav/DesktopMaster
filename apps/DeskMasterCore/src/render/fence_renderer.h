@@ -3,6 +3,7 @@
 #include "deskmaster/desktop_model.h"
 #include "deskmaster/theme_profile.h"
 #include "icon_cache.h"
+#include "ui/tool_cards.h"
 
 #include <windows.h>
 
@@ -21,6 +22,7 @@ enum class FenceHitRegion : uint8_t {
     PortalUpButton,
     Item,
     ContentEmpty,
+    ToolButton,
     ResizeRight,
     ResizeBottom,
     ResizeBottomRight,
@@ -33,6 +35,7 @@ struct FenceHitTestResult {
 
 struct FenceRenderInput {
     const model::DesktopGroup* group = nullptr;
+    const tools::View* tool = nullptr;
     const theme::ThemeConfig* theme = nullptr;
     const theme::StaticBackdropTile* staticBlurTile = nullptr;
     std::vector<const model::DesktopItem*> items;

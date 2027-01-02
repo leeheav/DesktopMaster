@@ -1,5 +1,6 @@
 #include "deskmaster/monitor_layout.h"
 
+#include "../apps/DeskMasterCore/src/host/desktop_click.h"
 #include <gtest/gtest.h>
 
 TEST(MonitorLayoutM5Test, DisconnectMigratesTemporarilyAndReconnectRestoresOriginalScreen) {
@@ -67,4 +68,23 @@ TEST(MonitorLayoutM5Test, DisconnectMigratesTemporarilyAndReconnectRestoresOrigi
             EXPECT_EQ(p.effectiveMonitorId, "MON-SECOND");
         }
     }
+}
+
+TEST(DesktopClickTest, OnlyTwoNearbyBlankClicksToggleOnce) {
+    deskmaster::host::DesktopClickTracker tracker;
+    auto click = [&](DWORD time, bool blank = true, LONG x = -100) {
+        EXPECT_FALSE(tracker.OnButton(true, blank, {x, 50}, time));
+        return tracker.OnButton(false, blank, {x, 50}, time + 1);
+    };
+    EXPECT_FALSE(click(1));
+    EXPECT_FALSE(click(3, false));
+    EXPECT_FALSE(click(5));
+    EXPECT_TRUE(click(7));
+    EXPECT_FALSE(click(9));
+    EXPECT_FALSE(click(11, true, 200));
+    EXPECT_FALSE(click(13, true, -100));
+    EXPECT_FALSE(click(14 + GetDoubleClickTime()));
+    tracker.Reset();
+    EXPECT_FALSE(click(MAXDWORD - 2));
+    EXPECT_TRUE(click(1));
 }

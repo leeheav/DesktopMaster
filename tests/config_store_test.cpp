@@ -1,5 +1,7 @@
 #include "deskmaster/config_store.h"
 
+#include "deskmaster/desktop_model.h"
+#include <nlohmann/json.hpp>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -102,4 +104,92 @@ TEST(ConfigStoreTest, AtomicSaveRotatesUpToFiveBackupsAndRecoversFromCorruption)
     auto recovered2 = store.Load();
     EXPECT_TRUE(recovered2.recoveredFromBackup);
     EXPECT_EQ(recovered2.config.activeProfileId, "profile-v4");
+}
+
+TEST(ConfigStoreTest, NamedSnapshotsRemainIndependentOfAutosavesAndExports) {
+    TempDirGuard tmp;
+    using namespace deskmaster::config;
+    ConfigStore store(ConfigStore::ResolveDataPaths(tmp.Path(), tmp.Path()));
+    auto doc = store.Load().config;
+    deskmaster::model::DesktopWorkspaceModel model;
+    const auto note = model.CreateTool("note", L"备忘录", {0.5f, 0.2f, 0.24f, 0.3f});
+    model.FindGroup(note)->toolText = L"计划\n整理文档";
+    doc.workspaceJson = model.ExportStateJson();
+    store.SaveSnapshot(Snapshot::Manual, doc);
+    const auto exported = tmp.Path() / L"桌面备份 01.json";
+    store.ExportBackup(exported, doc);
+    const auto saved = doc.workspaceJson;
+
+    ASSERT_TRUE(model.DeleteGroup(note));
+    doc.workspaceJson = model.ExportStateJson();
+    store.SaveSnapshot(Snapshot::BeforeRestore, doc);
+    for (int i = 0; i < 8; ++i) store.Save(doc);
+    ConfigDocument loaded;
+    for (const auto& file : {store.SnapshotPath(Snapshot::Manual), exported}) {
+        ASSERT_TRUE(ConfigStore::TryReadFile(file, loaded));
+        EXPECT_EQ(loaded.workspaceJson, saved);
+    }
+    ASSERT_TRUE(ConfigStore::TryReadFile(store.SnapshotPath(Snapshot::BeforeRestore), loaded));
+    EXPECT_EQ(loaded.workspaceJson, doc.workspaceJson);
+    store.ExportBackup(exported, doc);
+    ASSERT_TRUE(ConfigStore::TryReadFile(exported, loaded));
+    EXPECT_EQ(loaded.workspaceJson, doc.workspaceJson);
+}
+
+TEST(ConfigStoreTest, FailedExportsDoNotOverwriteBackupsOrLiveConfig) {
+    TempDirGuard tmp;
+    using namespace deskmaster::config;
+    ConfigStore store(ConfigStore::ResolveDataPaths(tmp.Path(), tmp.Path()));
+    auto doc = store.Load().config;
+    doc.workspaceJson = deskmaster::model::DesktopWorkspaceModel{}.ExportStateJson();
+    const auto exported = tmp.Path() / L"saved.json";
+    store.ExportBackup(exported, doc);
+    store.SaveSnapshot(Snapshot::Manual, doc);
+    EXPECT_THROW(store.ExportBackup(store.GetPaths().configFile, doc), std::invalid_argument);
+    EXPECT_THROW(store.ExportBackup(store.SnapshotPath(Snapshot::Manual), doc), std::invalid_argument);
+    EXPECT_THROW(store.ExportBackup(tmp.Path() / L"not-json.txt", doc), std::invalid_argument);
+    const auto validState = doc.workspaceJson;
+    doc.workspaceJson = "{}";
+    EXPECT_THROW(store.ExportBackup(exported, doc), std::runtime_error);
+    EXPECT_THROW(store.SaveSnapshot(Snapshot::Manual, doc), std::runtime_error);
+    ConfigDocument checked;
+    ASSERT_TRUE(ConfigStore::TryReadFile(exported, checked));
+    EXPECT_EQ(checked.workspaceJson, validState);
+    ASSERT_TRUE(ConfigStore::TryReadFile(store.SnapshotPath(Snapshot::Manual), checked));
+    EXPECT_EQ(checked.workspaceJson, validState);
+    EXPECT_TRUE(store.Load().config.workspaceJson.empty());
+}
+
+TEST(ConfigStoreTest, WorkspaceAndSceneSurviveRestartAndRejectBadImports) {
+    TempDirGuard tmp;
+    using namespace deskmaster::config;
+    const auto paths = ConfigStore::ResolveDataPaths(tmp.Path(), tmp.Path());
+    ConfigStore store(paths);
+    auto doc = store.Load().config;
+    deskmaster::model::DesktopWorkspaceModel model;
+    ASSERT_TRUE(model.RenameGroup("grp-files", L"文档项目"));
+    doc.workspaceJson = model.ExportStateJson();
+    doc.activeProfileId = "profile-game";
+    doc.sceneSettings[doc.activeProfileId] = SceneSettings{
+        "theme-cartoon-pop", false, 11, 5.5f, R"({"areas":[],"widthPx":1920})"};
+    doc.rawExtraJson = R"({"futureSection":{"test":true}})";
+    store.Save(doc);
+    const auto loaded = store.Load().config;
+    EXPECT_EQ(loaded.workspaceJson, doc.workspaceJson);
+    EXPECT_EQ(loaded.activeProfileId, "profile-game");
+    const auto& scene = loaded.sceneSettings.at(loaded.activeProfileId);
+    EXPECT_EQ(scene.themeId, "theme-cartoon-pop");
+    EXPECT_FALSE(scene.staticBlurEnabled);
+    EXPECT_EQ(scene.staticBlurRadiusPx, 11);
+    EXPECT_FLOAT_EQ(scene.groupCornerRadiusDip, 5.5f);
+    EXPECT_EQ(scene.wallpaperJson, doc.sceneSettings.at(doc.activeProfileId).wallpaperJson);
+    EXPECT_EQ(nlohmann::json::parse(loaded.rawExtraJson)["futureSection"]["test"], true);
+
+    const auto bad = tmp.Path() / L"invalid.json";
+    std::ofstream(bad) << R"({"schemaVersion":1,"app":{"autoStart":"oops"}})";
+    EXPECT_FALSE(ConfigStore::TryReadFile(bad, doc));
+    std::ofstream(bad) << R"({"schemaVersion":1,"app":{},"workspace":{}})";
+    EXPECT_FALSE(ConfigStore::TryReadFile(bad, doc));
+    EXPECT_EQ(store.Load().config.configRevision, loaded.configRevision);
+    EXPECT_EQ(doc.workspaceJson, loaded.workspaceJson);
 }

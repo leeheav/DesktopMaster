@@ -15,7 +15,6 @@ namespace deskmaster::shell {
 namespace {
 
 constexpr ULONG_PTR kWakeKeyStop = 1;
-constexpr ULONG_PTR kWakeKeyAdd = 2;
 constexpr ULONG_PTR kWatchKeyBase = 100;
 constexpr DWORD kWatchBufferSize = 32768;
 
@@ -36,7 +35,8 @@ struct DirectoryWatcher::Impl {
         wil::unique_hfile dirHandle;
         OVERLAPPED overlapped{};
         std::vector<uint8_t> buffer;
-        bool active = false;
+        bool inFlight = false;
+        bool removed = false;
 
         // Pending debounced batch state
         bool hasPending = false;
@@ -58,7 +58,7 @@ struct DirectoryWatcher::Impl {
     std::thread worker;
 
     bool ArmWatch(WatchEntry& entry) {
-        if (!entry.dirHandle || !entry.active) {
+        if (!entry.dirHandle || entry.removed || entry.inFlight) {
             return false;
         }
         entry.overlapped = {};
@@ -71,7 +71,23 @@ struct DirectoryWatcher::Impl {
             nullptr,
             &entry.overlapped,
             nullptr);
-        return ok != FALSE;
+        entry.inFlight = ok != FALSE;
+        return entry.inFlight;
+    }
+
+    bool Attach(WatchEntry& entry) {
+        return CreateIoCompletionPort(entry.dirHandle.get(), iocp.get(), entry.key, 0) &&
+               ArmWatch(entry);
+    }
+
+    // CancelIoEx is asynchronous. The IOCP worker owns the storage until it
+    // dequeues the final completion (success or cancellation) for this key.
+    void Retire(WatchEntry& entry) {
+        entry.removed = true;
+        entry.hasPending = false;
+        if (entry.inFlight) {
+            CancelIoEx(entry.dirHandle.get(), &entry.overlapped);
+        }
     }
 
     void ParseNotifications(WatchEntry& entry, DWORD bytesTransferred) {
@@ -162,69 +178,42 @@ struct DirectoryWatcher::Impl {
     }
 
     void RunLoop() {
-        // Arm all watches that were added before Start()
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto& w : watches) {
-                if (w->dirHandle && !w->active) {
-                    if (CreateIoCompletionPort(w->dirHandle.get(), iocp.get(), w->key, 0) != nullptr) {
-                        w->active = true;
-                        (void)ArmWatch(*w);
-                    }
-                }
-            }
-        }
-
-        while (running.load()) {
+        for (;;) {
             const DWORD timeoutMs = ComputeNextTimeoutMs();
             DWORD bytes = 0;
             ULONG_PTR key = 0;
             LPOVERLAPPED ov = nullptr;
-
             const BOOL ok = GetQueuedCompletionStatus(iocp.get(), &bytes, &key, &ov, timeoutMs);
-            if (!ok) {
-                const DWORD err = GetLastError();
-                if (err == WAIT_TIMEOUT) {
-                    FlushDueBatches();
-                    continue;
-                }
-                if (ov == nullptr) {
-                    if (!running.load()) {
-                        break;
-                    }
-                    continue;
-                }
-                // Cancelled I/O for a removed watch or shutdown
-                continue;
-            }
-
-            if (key == kWakeKeyStop) {
-                break;
-            }
-            if (key == kWakeKeyAdd) {
+            const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            if (ov != nullptr) {
                 std::lock_guard<std::mutex> lock(mutex);
-                for (auto& w : watches) {
-                    if (w->dirHandle && !w->active) {
-                        if (CreateIoCompletionPort(w->dirHandle.get(), iocp.get(), w->key, 0) != nullptr) {
-                            w->active = true;
-                            (void)ArmWatch(*w);
+                for (auto it = watches.begin(); it != watches.end(); ++it) {
+                    auto& entry = **it;
+                    if (entry.key != key) {
+                        continue;
+                    }
+                    entry.inFlight = false;
+                    if (entry.removed) {
+                        watches.erase(it);
+                    } else {
+                        ParseNotifications(entry, ok ? bytes : 0);
+                        // Retry notification overflow, but avoid an immediate error
+                        // loop on a deleted directory or a disconnected volume.
+                        if ((!ok && error != ERROR_NOTIFY_ENUM_DIR) || !ArmWatch(entry)) {
+                            entry.overflowed = true;
                         }
                     }
+                    break;
                 }
-                continue;
             }
-
-            {
+            if (!running.load()) {
                 std::lock_guard<std::mutex> lock(mutex);
-                for (auto& w : watches) {
-                    if (w->key == key && w->active) {
-                        ParseNotifications(*w, bytes);
-                        (void)ArmWatch(*w);
-                        break;
-                    }
+                if (watches.empty()) {
+                    return;
                 }
+            } else {
+                FlushDueBatches();
             }
-            FlushDueBatches();
         }
     }
 };
@@ -244,7 +233,8 @@ DirectoryWatcher::~DirectoryWatcher() {
 }
 
 bool DirectoryWatcher::AddWatch(const std::string& tag, const std::filesystem::path& directory) {
-    if (tag.empty() || directory.empty() || !std::filesystem::exists(directory)) {
+    std::error_code ec;
+    if (tag.empty() || directory.empty() || !std::filesystem::is_directory(directory, ec)) {
         return false;
     }
 
@@ -266,14 +256,20 @@ bool DirectoryWatcher::AddWatch(const std::string& tag, const std::filesystem::p
     entry->dirHandle = std::move(hDir);
     entry->buffer.resize(kWatchBufferSize);
 
-    {
-        std::lock_guard<std::mutex> lock(m_impl->mutex);
-        entry->key = m_impl->nextKey++;
-        m_impl->watches.push_back(std::move(entry));
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if (!m_impl->running && m_impl->iocp) {
+        return false;  // Stop is draining outstanding requests.
     }
-
-    if (m_impl->running.load() && m_impl->iocp) {
-        PostQueuedCompletionStatus(m_impl->iocp.get(), 0, kWakeKeyAdd, nullptr);
+    for (const auto& watch : m_impl->watches) {
+        if (!watch->removed && watch->tag == tag) {
+            return false;
+        }
+    }
+    entry->key = m_impl->nextKey++;
+    m_impl->watches.push_back(std::move(entry));
+    if (m_impl->running && !m_impl->Attach(*m_impl->watches.back())) {
+        m_impl->watches.pop_back();
+        return false;
     }
     return true;
 }
@@ -281,21 +277,20 @@ bool DirectoryWatcher::AddWatch(const std::string& tag, const std::filesystem::p
 void DirectoryWatcher::RemoveWatch(const std::string& tag) {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     for (auto it = m_impl->watches.begin(); it != m_impl->watches.end(); ++it) {
-        if ((*it)->tag == tag) {
-            (*it)->active = false;
-            if ((*it)->dirHandle) {
-                CancelIoEx((*it)->dirHandle.get(), nullptr);
-                (*it)->dirHandle.reset();
+        if (!(*it)->removed && (*it)->tag == tag) {
+            m_impl->Retire(**it);
+            if (!(*it)->inFlight) {
+                m_impl->watches.erase(it);
             }
-            m_impl->watches.erase(it);
-            break;
+            return;
         }
     }
 }
 
 bool DirectoryWatcher::Start() {
-    if (m_impl->running.load()) {
-        return true;
+    std::unique_lock lock(m_impl->mutex);
+    if (m_impl->iocp) {
+        return m_impl->running.load();
     }
     m_impl->iocp.reset(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
     if (!m_impl->iocp) {
@@ -303,32 +298,33 @@ bool DirectoryWatcher::Start() {
     }
     m_impl->running.store(true);
     m_impl->worker = std::thread([this] { m_impl->RunLoop(); });
+    // Arm synchronously so changes immediately after Start cannot be missed.
+    for (auto& watch : m_impl->watches) {
+        if (!m_impl->Attach(*watch)) {
+            lock.unlock();
+            Stop();
+            return false;
+        }
+    }
     return true;
 }
 
 void DirectoryWatcher::Stop() {
-    if (!m_impl || !m_impl->running.exchange(false)) {
-        return;
-    }
     {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
-        for (auto& w : m_impl->watches) {
-            w->active = false;
-            if (w->dirHandle) {
-                CancelIoEx(w->dirHandle.get(), nullptr);
-            }
+        if (!m_impl->running.exchange(false)) {
+            return;
         }
-    }
-    if (m_impl->iocp) {
+        for (auto& watch : m_impl->watches) {
+            m_impl->Retire(*watch);
+        }
+        std::erase_if(m_impl->watches, [](const auto& w) { return !w->inFlight; });
         PostQueuedCompletionStatus(m_impl->iocp.get(), 0, kWakeKeyStop, nullptr);
     }
     if (m_impl->worker.joinable()) {
         m_impl->worker.join();
     }
-    {
-        std::lock_guard<std::mutex> lock(m_impl->mutex);
-        m_impl->watches.clear();
-    }
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
     m_impl->iocp.reset();
 }
 
